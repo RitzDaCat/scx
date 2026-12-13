@@ -1,5 +1,9 @@
 # Research and experimental patches
 
+The [Cake 1.4.7 nightly review](cake-1.4.7-review/README.md) traces the
+December 11 ShadowGate builds, measures the change in nanoseconds per frame
+and gives reproducers for the queue and verifier findings.
+
 The [Cake 1.4.2 system review](cake-system-review/README.md) includes editable
 CAD and Blender models, a cache-line map, a measured ShadowGate frame and
 the corresponding placement and progress checks.
