@@ -4,7 +4,7 @@
 
 **A zero-flag Linux `sched_ext` CPU scheduler tuned for games and everyday responsiveness.**
 
-![Version 1.4.9](https://img.shields.io/badge/version-1.4.9-1f6feb?style=flat-square)
+![Version 1.5.0](https://img.shields.io/badge/version-1.5.0-1f6feb?style=flat-square)
 ![Linux 6.12–7.4+](https://img.shields.io/badge/linux-6.12%20%E2%80%93%207.4%2B-238636?style=flat-square)
 ![Zero-Flag Policy](https://img.shields.io/badge/config-zero--flag-8957e5?style=flat-square)
 ![License GPL-2.0-only](https://img.shields.io/badge/license-GPL--2.0--only-6e7681?style=flat-square)

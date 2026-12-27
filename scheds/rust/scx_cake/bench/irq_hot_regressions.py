@@ -132,21 +132,21 @@ static void test_four_way_smt_expands_all_mates(void)
 			cake_core_mates[c] = mask & ~(1ULL << c);
 		}
 	}
-	cake_irq_hot_set(0, true);
+	assert(cake_irq_hot_set(0, 1) == 1);
 	assert(cpu_irq_hot_words[0] == 1ULL);
 	assert(cpu_irq_hot_cores == 0xfULL);
 	/* Second thread on the SAME core is still allowed (expanded core count stays 4 < 8). */
-	cake_irq_hot_set(2, true);
+	assert(cake_irq_hot_set(2, 1) == 1);
 	assert(cpu_irq_hot_words[0] == 5ULL);
 	assert(cpu_irq_hot_cores == 0xfULL);
 	/* Another physical core would hit 8*6 == 48 >= 48 -> rejected by physical-core cap. */
-	cake_irq_hot_set(4, true);
+	assert(cake_irq_hot_set(4, 1) == 0);
 	assert(cpu_irq_hot_words[0] == 5ULL);
 	assert(cpu_irq_hot_cores == 0xfULL);
-	cake_irq_hot_set(0, false);
+	assert(cake_irq_hot_set(0, 0) == 0);
 	assert(cpu_irq_hot_words[0] == 4ULL);
 	assert(cpu_irq_hot_cores == 0xfULL);
-	cake_irq_hot_set(2, false);
+	assert(cake_irq_hot_set(2, 0) == 0);
 	assert(cpu_irq_hot_words[0] == 0ULL);
 	assert(cpu_irq_hot_cores == 0ULL);
 }

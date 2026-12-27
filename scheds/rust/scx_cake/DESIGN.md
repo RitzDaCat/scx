@@ -195,7 +195,7 @@ discovery as scheduler startup and prints the selected mask and its source.
 
 | Signal | Source |
 |---|---|
-| IRQ sink | event-driven in BPF with zero userspace polling: every 128th outermost IRQ/softirq exit (minimum 250 ms jiffies window) reads per-CPU `kernel_cpustat` (`IRQ + softirq`); > 3.12% (1/32) flags the CPU and its SMT sibling core via lock-free CAS + `xchg`, <= 1.56% (1/64) clears it. Flagged sinks stay a strict minority (< 1/2 online physical cores via `nr_online_cores`, 4-way SMT safe) across all CPU words, and quiet sinks expire after 2 s on census rollover (or per-window on wide hosts) |
+| IRQ sink | event-driven in BPF with zero userspace polling and zero `ops.stopping` coupling: every 128th outermost IRQ/softirq exit (minimum 250 ms jiffies window) reads per-CPU `kernel_cpustat` (`IRQ + softirq`); > 3.12% (1/32) flags the CPU and its SMT sibling core via lock-free CAS + `xchg`, <= 1.56% (1/64) clears it. Flagged sinks stay a strict minority (< 1/2 online physical cores via `nr_online_cores`, 4-way SMT safe) across all CPU words. On the 0 -> 1 hot transition, Cake arms a single CPU-pinned one-shot `bpf_timer` (`BPF_F_TIMER_CPU_PIN`, 250 ms, zero timers armed while quiet) on the noisy CPU itself to clear dead-silent sinks in 250 ms across both one-word and wide hosts |
 | Handler running now | IRQ and softirq entry/exit hooks keep a per-CPU depth |
 | Tick about to fire | next tick within one wake hop (startup probe p99; off if that exceeds a quarter tick) |
 | IRQ-hot (patched kernel) | `--kernel-signals on`: more than 1/8 of recent time in handlers |

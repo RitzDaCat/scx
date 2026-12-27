@@ -978,18 +978,28 @@ static __always_inline u64 cake_smt_expand(u64 seats)
 	return cake_smt_expand_walk(seats);
 }
 
-/* Event-driven chronic IRQ sink state; updated on IRQ exit and expired on census rollover. */
+/* Event-driven chronic IRQ sink state; sampled on IRQ exit, cleared by pinned one-shot timer. */
 u64 cpu_irq_hot_count;
-u64 cake_irq_ttl_jiffies;
 u64 cake_irq_win_jiffies;
-u64 cake_irq_expire_jiffies;
+u8 cake_irq_timers_ready = 0;
 
 extern const struct kernel_cpustat kernel_cpustat __ksym __weak;
+
+struct cake_irq_timer {
+	struct bpf_timer timer;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, u32);
+	__type(value, struct cake_irq_timer);
+	__uint(max_entries, 1);
+} cake_irq_timers SEC(".maps");
 
 enum {
 	CAKE_IRQ_SAMPLE_MASK	= 127,
 	CAKE_IRQ_WIN_MIN_NS	= 250 * NSEC_PER_MSEC,
-	CAKE_IRQ_TTL_NS		= 2000 * NSEC_PER_MSEC,
+	CAKE_IRQ_RECHECK_NS	= 250 * NSEC_PER_MSEC,
 	CAKE_IRQ_ON_SHIFT	= 5,	/* > 1/32 (~3.12 %) IRQ+softirq share flags a sink */
 	CAKE_IRQ_OFF_SHIFT	= 6,	/* <= 1/64 (~1.56 %) clears it */
 };
@@ -998,11 +1008,11 @@ enum {
 struct cake_irq_slot {
 	u32 depth;
 	u32 exits;
+	u32 timer_armed;
 	u64 irq_ns;
 	u64 sample_jiffies;
-	u64 hot_jiffies;
 	u8 idle_deep;
-	u8 pad[STATE_SLOT_BYTES - 2 * sizeof(u32) - 3 * sizeof(u64) - 1];
+	u8 pad[STATE_SLOT_BYTES - 3 * sizeof(u32) - 4 - 2 * sizeof(u64) - 1];
 };
 _Static_assert(sizeof(struct cake_irq_slot) == STATE_SLOT_BYTES,
 	       "cake_irq_slot must keep the slot stride");
@@ -1029,7 +1039,7 @@ static __always_inline void cake_irq_hot_cores_sync(void)
 	}
 }
 
-/* Global cold subprogram: verified once rather than per expiry-loop iteration. */
+/* Global cold subprogram: returns 1 if @c is hot after update, 0 if clear or capped. */
 __noinline s32 cake_irq_hot_set(u32 c, u32 hot)
 {
 	u32 wi = (c >> 6) & (QMASK_WORDS - 1);
@@ -1046,7 +1056,7 @@ __noinline s32 cake_irq_hot_set(u32 c, u32 hot)
 			if (next == cur) {
 				if (hot && !(READ_ONCE(cpu_irq_hot_cores) & bit))
 					cake_irq_hot_cores_sync();
-				return 0;
+				return hot ? 1 : 0;
 			}
 			/* Strict minority of physical cores: expanded hot mask < 1/2 online CPUs. */
 			if (hot && nr_cpu_online3 &&
@@ -1055,7 +1065,7 @@ __noinline s32 cake_irq_hot_set(u32 c, u32 hot)
 			seen = __sync_val_compare_and_swap(&cpu_irq_hot_words[0], cur, next);
 			if (seen == cur) {
 				cake_irq_hot_cores_sync();
-				return 0;
+				return hot ? 1 : 0;
 			}
 			cur = seen;
 		}
@@ -1068,7 +1078,7 @@ __noinline s32 cake_irq_hot_set(u32 c, u32 hot)
 		u64 prev;
 
 		if (READ_ONCE(cpu_irq_hot_words[wi]) & bit)
-			return 0;
+			return 1;
 		if (nr_cpu_online3) {
 			u64 cnt = READ_ONCE(cpu_irq_hot_count);
 			bool reserved = false;
@@ -1092,76 +1102,87 @@ __noinline s32 cake_irq_hot_set(u32 c, u32 hot)
 		prev = __atomic_fetch_or(&cpu_irq_hot_words[wi], bit, __ATOMIC_SEQ_CST);
 		if ((prev & bit) && nr_cpu_online3)
 			__atomic_fetch_sub(&cpu_irq_hot_count, 1, __ATOMIC_RELAXED);
+		return 1;
 	} else {
 		u64 prev = __atomic_fetch_and(&cpu_irq_hot_words[wi], ~bit, __ATOMIC_SEQ_CST);
 
 		if ((prev & bit) && nr_cpu_online3)
 			__atomic_fetch_sub(&cpu_irq_hot_count, 1, __ATOMIC_RELAXED);
-	}
-	return 0;
-}
-
-/* Cold: expire any quiet sink on the 256 ms census rollover; zero hot-path cost. */
-static __noinline void cake_irq_expire_cold(void)
-{
-	u64 hot = READ_ONCE(cpu_irq_hot_words[0]);
-	u64 j, ttl = cake_irq_ttl_jiffies;
-	u32 i;
-
-	if (!hot) {
-		if (READ_ONCE(cpu_irq_hot_cores))
-			cake_irq_hot_cores_sync();
-		return;
-	}
-	if (!ttl)
-		return;
-	j = bpf_jiffies64();
-	for (i = 0; i < CPU_WORD_BITS && hot; i++) {
-		u32 c = cake_ctz64(hot);
-
-		barrier_var(c);
-		c &= CPU_WORD_BITS - 1;
-		if ((s64)(j - READ_ONCE(cake_irq_live[c].hot_jiffies)) > (s64)ttl)
-			cake_irq_hot_set(c, 0);
-		hot &= hot - 1;
+		return 0;
 	}
 }
 
-/* Cold (wide hosts): expire quiet sinks once per window across all CPU words. */
-static __noinline void cake_irq_expire_wide(void)
+/* Arm this CPU's pinned one-shot timer on the 0 -> 1 hot transition; zero irq_work while hot. */
+static __always_inline void cake_irq_timer_arm(u32 c)
 {
-	u64 j, win = cake_irq_win_jiffies, ttl = cake_irq_ttl_jiffies;
-	u32 wi;
+	u32 key = c & (MAX_CPUS - 1);
+	struct cake_irq_slot *slot = &cake_irq_live[key];
+	struct cake_irq_timer *it;
 
-	if (!win || !ttl)
+	if (!READ_ONCE(cake_irq_timers_ready) || READ_ONCE(slot->timer_armed))
 		return;
+	if (__atomic_exchange_n(&slot->timer_armed, 1, __ATOMIC_ACQ_REL))
+		return;
+	it = bpf_map_lookup_elem(&cake_irq_timers, &key);
+	if (!it || bpf_timer_start(&it->timer, CAKE_IRQ_RECHECK_NS, BPF_F_TIMER_CPU_PIN))
+		WRITE_ONCE(slot->timer_armed, 0);
+}
+
+/* Pinned one-shot recheck on the noisy CPU: clears quiet sinks in 250 ms, disarms when clear. */
+static int cake_irq_timer_cb(void *map, u32 *key, struct cake_irq_timer *it)
+{
+	u32 c = *key & (MAX_CPUS - 1);
+	struct cake_irq_slot *slot = &cake_irq_live[c];
+	u64 j, last, cur = 0, win = cake_irq_win_jiffies;
+	s64 dj;
+	bool still_hot = false;
+
+	if (!READ_ONCE(cake_irq_timers_ready) || !cake_cpu_irq_hot(c)) {
+		WRITE_ONCE(slot->timer_armed, 0);
+		barrier();
+		if (READ_ONCE(cake_irq_timers_ready) && unlikely(cake_cpu_irq_hot(c)))
+			cake_irq_timer_arm(c);
+		return 0;
+	}
+	if (!bpf_ksym_exists(&kernel_cpustat) || !win || !cake_tick_ns) {
+		cake_irq_hot_set(c, 0);
+		WRITE_ONCE(slot->timer_armed, 0);
+		return 0;
+	}
 	j = bpf_jiffies64();
-	if ((s64)(j - READ_ONCE(cake_irq_expire_jiffies)) < (s64)win)
-		return;
-	WRITE_ONCE(cake_irq_expire_jiffies, j);
-	bpf_for(wi, 0, QMASK_WORDS) {
-		u64 hot;
-		u32 i;
+	last = READ_ONCE(slot->sample_jiffies);
+	dj = (s64)(j - last);
+	/* Shift out if IRQ exit just sampled this CPU so a short sub-window never false-clears. */
+	if (last && dj < (s64)(win >> 1)) {
+		u64 rem = dj > 0 ? (win - (u64)dj) * cake_tick_ns : CAKE_IRQ_RECHECK_NS;
 
-		if ((wi << 6) >= nr_cpu_span)
-			break;
-		hot = READ_ONCE(cpu_irq_hot_words[wi & (QMASK_WORDS - 1)]);
-		if (!hot)
-			continue;
-		bpf_for(i, 0, CPU_WORD_BITS) {
-			u32 c;
+		if (!bpf_timer_start(&it->timer, rem, BPF_F_TIMER_CPU_PIN))
+			return 0;
+	}
+	{
+		const struct kernel_cpustat *kcs = bpf_per_cpu_ptr(&kernel_cpustat, c);
 
-			if (!hot)
-				break;
-			c = ((wi & (QMASK_WORDS - 1)) << 6) |
-			    (cake_ctz64(hot) & (CPU_WORD_BITS - 1));
-			barrier_var(c);
-			c &= MAX_CPUS - 1;
-			if ((s64)(j - READ_ONCE(cake_irq_live[c].hot_jiffies)) > (s64)ttl)
-				cake_irq_hot_set(c, 0);
-			hot &= hot - 1;
+		if (kcs) {
+			cur = kcs->cpustat[CPUTIME_IRQ] + kcs->cpustat[CPUTIME_SOFTIRQ];
+			if (last && dj > 0 && cur >= slot->irq_ns)
+				still_hot = (cur - slot->irq_ns) >
+					    (((u64)dj * cake_tick_ns) >> CAKE_IRQ_OFF_SHIFT);
 		}
 	}
+	slot->sample_jiffies = j;
+	slot->irq_ns = cur;
+
+	if (still_hot && READ_ONCE(cake_irq_timers_ready)) {
+		if (!bpf_timer_start(&it->timer, CAKE_IRQ_RECHECK_NS,
+				     BPF_F_TIMER_CPU_PIN))
+			return 0;
+	}
+	cake_irq_hot_set(c, 0);
+	WRITE_ONCE(slot->timer_armed, 0);
+	barrier();
+	if (READ_ONCE(cake_irq_timers_ready) && unlikely(cake_cpu_irq_hot(c)))
+		cake_irq_timer_arm(c);
+	return 0;
 }
 
 /* Bad wake target: chronically loud (the mask) or inside a handler now; each misses the other. */
@@ -1208,30 +1229,32 @@ static __noinline void cake_irq_sample_cold(u32 c)
 {
 	struct cake_irq_slot *slot = &cake_irq_live[c & (MAX_CPUS - 1)];
 	const struct kernel_cpustat *kcs;
-	u64 j, dj, el, cur, win = cake_irq_win_jiffies;
+	u64 j, last, el, cur, win = cake_irq_win_jiffies;
+	s64 dj;
 
-	if (!bpf_ksym_exists(&kernel_cpustat) || !win || !cake_tick_ns)
+	if (!READ_ONCE(cake_irq_timers_ready) || !bpf_ksym_exists(&kernel_cpustat) ||
+	    !win || !cake_tick_ns)
 		return;
 	j = bpf_jiffies64();
-	dj = j - slot->sample_jiffies;
-	if (slot->sample_jiffies && (s64)dj < (s64)win)
+	last = READ_ONCE(slot->sample_jiffies);
+	dj = (s64)(j - last);
+	if (last && dj < (s64)win)
 		return;
 	kcs = bpf_this_cpu_ptr(&kernel_cpustat);
 	if (!kcs)
 		return;
 	cur = kcs->cpustat[CPUTIME_IRQ] + kcs->cpustat[CPUTIME_SOFTIRQ];
-	if (slot->sample_jiffies && cur >= slot->irq_ns &&
-	    dj <= 4ULL * cake_irq_ttl_jiffies) {
+	if (last && dj > 0 && cur >= slot->irq_ns && (u64)dj <= 32ULL * win) {
 		u64 delta = cur - slot->irq_ns;
 		bool was_hot = cake_cpu_irq_hot(c);
 		bool hot;
 
-		el = dj * cake_tick_ns;
+		el = (u64)dj * cake_tick_ns;
 		hot = was_hot ? (delta > (el >> CAKE_IRQ_OFF_SHIFT)) :
 				(delta > (el >> CAKE_IRQ_ON_SHIFT));
 		if (hot) {
-			slot->hot_jiffies = j;
-			cake_irq_hot_set(c, 1);
+			if (cake_irq_hot_set(c, 1) > 0)
+				cake_irq_timer_arm(c);
 		} else if (was_hot) {
 			cake_irq_hot_set(c, 0);
 		}
@@ -2126,8 +2149,6 @@ static __noinline void cake_home_sample(struct task_struct *p __arg_trusted, u32
 		cake_home_census = 0;
 		cake_home_heavy_census = 0;
 		cake_home_census_t = now;
-		if (READ_ONCE(cpu_irq_hot_words[0]) || READ_ONCE(cpu_irq_hot_cores))
-			cake_irq_expire_cold();
 	}
 	/* Deprioritized/batch background tasks never claim fixed homes or crowd out game anchors. */
 	if (p->static_prio > 120 || p->policy == SCHED_BATCH || p->policy == SCHED_IDLE) {
@@ -4150,14 +4171,8 @@ void BPF_STRUCT_OPS(cake_stopping, struct task_struct *p, bool runnable)
 		u64 nvcsw = p->nvcsw;
 		u64 n = nvcsw | 1;
 
-		if (unlikely(!(nvcsw & HOME_TICK_MASK))) {
-			if (cake_one_word) {
-				if (cpu < CPU_WORD_BITS)
-					cake_home_sample(p, cpu);
-			} else {
-				cake_irq_expire_wide();
-			}
-		}
+		if (cake_one_word && cpu < CPU_WORD_BITS && unlikely(!(nvcsw & HOME_TICK_MASK)))
+			cake_home_sample(p, cpu);
 		if (cake_one_word && cpu < CPU_WORD_BITS && cake_stage_from(se, n))
 			cake_stopping_seat_hold(p, cpu);
 	}
@@ -4298,15 +4313,25 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(cake_init)
 	/* Tick clock for task age and event-driven IRQ-sink windows, measured once. */
 	if (cake_tick_ns) {
 		cake_jiffies_offset = bpf_ktime_get_ns() - bpf_jiffies64() * cake_tick_ns;
-		cake_irq_ttl_jiffies = (CAKE_IRQ_TTL_NS + cake_tick_ns - 1) / cake_tick_ns;
 		cake_irq_win_jiffies = (CAKE_IRQ_WIN_MIN_NS + cake_tick_ns - 1) / cake_tick_ns;
 	}
 	cake.frontier.stamp = scx_bpf_now();	/* the rate band starts at attach */
 
 	bpf_for(i, 0, nr) {
-		ret = scx_bpf_create_dsq((u64)(u32)i, -1);
+		u32 ci = (u32)i;
+		struct cake_irq_timer *it;
+
+		ret = scx_bpf_create_dsq((u64)ci, -1);
 		if (ret)
 			return ret;
+		it = bpf_map_lookup_elem(&cake_irq_timers, &ci);
+		if (it) {
+			ret = bpf_timer_init(&it->timer, &cake_irq_timers, CLOCK_MONOTONIC);
+			if (!ret)
+				ret = bpf_timer_set_callback(&it->timer, cake_irq_timer_cb);
+			if (ret)
+				return ret;
+		}
 	}
 	/* One wake pool per LLC; a one-LLC host uses pool 0. */
 	bpf_for(i, 0, MAX_LLCS) {
@@ -4330,6 +4355,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(cake_init)
 		scx_bpf_put_idle_cpumask(im);
 	}
 
+	WRITE_ONCE(cake_irq_timers_ready, 1);
 	return 0;
 }
 
@@ -4343,6 +4369,7 @@ void BPF_STRUCT_OPS(cake_exit, struct scx_exit_info *ei)
 {
 	u32 i;
 
+	WRITE_ONCE(cake_irq_timers_ready, 0);
 	__COMPAT_scx_bpf_events(&cake_events, sizeof(cake_events));
 	for (i = 0; i < MAX_LLCS; i++) {
 		u64 c = READ_ONCE(cake.pool[i].counts);

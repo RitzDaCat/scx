@@ -835,7 +835,12 @@ impl<'a> Scheduler<'a> {
             0
         };
         rodata.cake_deep_idle_mask = deep_idle_mask;
+        let irq_timer_entries = rodata.nr_cpu_span.max(1);
 
+        skel.maps
+            .cake_irq_timers
+            .set_max_entries(irq_timer_entries)
+            .context("failed to size cake_irq_timers map")?;
         configure_acquire_census(&mut skel, probe_on);
         skel.struct_ops.cake_ops_mut().flags =
             cake_ops_flags(one_word, if signals.enabled { signals.flag } else { 0 });
@@ -2514,6 +2519,10 @@ mod tests {
                 skel.maps.data_cake_ranks_data.as_mut().unwrap(),
                 shape,
             )?;
+            let irq_timer_entries = skel.maps.rodata_data.as_ref().unwrap().nr_cpu_span.max(1);
+            skel.maps
+                .cake_irq_timers
+                .set_max_entries(irq_timer_entries)?;
             super::configure_acquire_census(&mut skel, false);
             skel.struct_ops.cake_ops_mut().flags = super::cake_ops_flags(one_word, 0);
             if skel.maps.rodata_data.as_ref().unwrap().cake_deep_idle_mask == 0 {

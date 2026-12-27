@@ -30,6 +30,8 @@ FUNC_SYMBOL = re.compile(r"([0-9a-f]{16}) [lgw ].{5}F \.text\s+[0-9a-f]+ (\S+)")
 FUNC_HEADER = re.compile(r"[0-9a-f]{16} <(\S+)>:$")
 # BPF_JMP | BPF_CALL with src_reg BPF_PSEUDO_CALL; the last four bytes are imm.
 PSEUDO_CALL = re.compile(r"\s+(\d+):\s+85 10 00 00 ((?:[0-9a-f]{2} ){3}[0-9a-f]{2})")
+# BPF_LD | BPF_DW | BPF_IMM taking a .text callback address; imm is the .text byte offset.
+LD_IMM64 = re.compile(r"\s+\d+:\s+18 [0-9a-f]{2} 00 00 ((?:[0-9a-f]{2} ){3}[0-9a-f]{2})")
 RELOCATION = re.compile(r"\s(R_BPF_\S+)\s+(\S+)")
 
 
@@ -41,16 +43,17 @@ def objdump(*args):
 def call_graph(obj):
     """Return {function: callees} and the names of the functions in .text."""
     text_at = {int(m[1], 16): m[2] for m in map(FUNC_SYMBOL.match, objdump("-t", obj)) if m}
-    graph, section, cur, pending = {}, None, None, None
+    graph, section, cur, pending, pending_ld = {}, None, None, None, None
 
     def settle():
         """A call with no relocation is relative to itself; it only occurs inside .text."""
-        nonlocal pending
+        nonlocal pending, pending_ld
         if pending:
             if section != ".text":
                 sys.exit(f"{cur}: call without a relocation outside .text")
             graph[cur].add(text_at[(pending[0] + pending[1] + 1) * INSN_BYTES])
         pending = None
+        pending_ld = None
 
     for line in objdump("-dr", obj):
         if line.startswith("Disassembly of section "):
@@ -63,7 +66,13 @@ def call_graph(obj):
         elif m := RELOCATION.search(line):
             kind, sym = m[1], m[2]
             if kind == "R_BPF_64_64" and (sym == ".text" or sym in text_at.values()):
-                sys.exit(f"{cur}: takes the address of {sym}; callback frames are not modelled")
+                if sym == ".text" and pending_ld is not None and pending_ld in text_at:
+                    graph[cur].add(text_at[pending_ld])
+                elif sym in text_at.values():
+                    graph[cur].add(sym)
+                else:
+                    sys.exit(f"{cur}: takes an unmapped address of {sym}")
+                pending_ld = None
             if pending and kind == "R_BPF_64_32":
                 if sym == ".text":
                     sym = text_at[(pending[1] + 1) * INSN_BYTES]
@@ -75,13 +84,18 @@ def call_graph(obj):
             if m := PSEUDO_CALL.match(line):
                 imm = struct.unpack("<i", bytes.fromhex(m[2].replace(" ", "")))[0]
                 pending = (int(m[1]), imm)
+            elif m := LD_IMM64.match(line):
+                pending_ld = struct.unpack("<I", bytes.fromhex(m[1].replace(" ", "")))[0]
     settle()
     return graph, set(text_at.values())
 
 
 def newest_release_object():
     build = Path(__file__).resolve().parents[4] / "target" / "release" / "build"
-    found = sorted(build.glob("scx_cake-*/out/bpf.bpf.o"), key=lambda p: p.stat().st_mtime)
+    found = sorted(
+        [*build.glob("scx_cake-*/out/bpf.bpf.o"), *build.glob("scx_cake/*/out/bpf.bpf.o")],
+        key=lambda p: p.stat().st_mtime,
+    )
     if not found:
         sys.exit(f"no scx_cake object under {build}; build first or pass a path")
     return found[-1]

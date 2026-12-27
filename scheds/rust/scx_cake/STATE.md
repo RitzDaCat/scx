@@ -11,6 +11,47 @@
 
 ---
 
+## 2026-12-27 · scx_cake 1.5.0 on nightly (pinned one-shot `bpf_timer` IRQ expiry)
+
+Landed on `origin/RitzDaCat/scx_cake-nightly` while keeping upstream PR #4105
+(`pr/cake-1.4.9`, 14/14 green across Linux 6.13-for-next + bpf-next) untouched.
+
+- **✅ Pinned one-shot `bpf_timer` IRQ expiry (`cake_irq_timers`, `BPF_F_TIMER_CPU_PIN`,
+  250 ms):** removes `cake_irq_expire_cold()`, `cake_irq_expire_wide()`, and all
+  IRQ-expiry hooks from `cake_stopping` / `cake_home_sample`. Zero timers are
+  armed while quiet; on the `0 -> 1` hot transition, a single per-CPU pinned
+  one-shot timer rechecks `kernel_cpustat` on the noisy CPU itself (never on
+  game fixed-home cores) and clears dead-silent sinks in 250 ms instead of 2 s,
+  unifying narrow (0-63) and wide (>64) hosts.
+  - **Verifier & code footprint (`veristat`, 22/22 PASS across baseline, 9950X,
+    Intel Hybrid `smt_shift=64` `probe=1`, wide 1024-CPU):** `cake_stopping`
+    shrank 31% in BPF size (`2,037 -> 1,403` insns, JIT `6,047 -> 4,880 B`,
+    -1.2 KB L1 I-cache), Intel Hybrid `probe=1` `147,848 -> 47,688` insns
+    (3.1x smaller), wide-1024 `7,643 -> 173` insns; `cake_irq_leave` stays at
+    43 verifier insns (`191 B` JIT); `call_depth.py` clean (`cake_stopping` 4,
+    `cake_init > cake_irq_timer_cb` 4, max 8).
+  - **`appsim` frames-only A/B (`20261227T122355_appsim`, `f7020da34` vs
+    `1.5.0`, 8 mirrored slots `ABBABAAB`, all `noisy` due to concurrent `nice 0`
+    `blender` + `FabledSkies` + `clang++`):** matched-load pairs show parity
+    (`s3_B` vs `s4_A` at 69.4% vs 69.5% busy: 2,079.1 FPS, 1% low 1,190 vs
+    1,186, `p99.9` 1.048 vs 1.094 ms; `s8_B` vs `s7_A` at 100% busy + ~600%
+    `blender`: avg 1,951.6 vs 1,885.6 FPS, 0.1% low 281.1 vs 262.9). ⏳ Quiet
+    `low`-noise A/B and targeted IRQ-burst A/B owed before upstreaming `1.5.0`.
+- **❌ Rejected (under further investigation): 32 ms kernel PELT `rq->avg_irq.util_avg > 32`
+  fast-trigger:**
+  - Tested in `20261227T120027_appsim` (`bpf_stats=1`, `cake_irq_leave` -17.5%)
+    and `20261227T121320_appsim` (`--frames-only`, `p99` +19.6%, `p99.9` +9.8%,
+    0.1% low -3.8%, and 5/5 heavy `clang++` slots dropped 50-112 FPS vs 4/4
+    `1.4.9` slots holding 2,078-2,079 FPS).
+  - `probe=1` telemetry pinned the cause: 32 ms PELT at threshold `32/1024`
+    (3.12%) fires on transient reschedule/TLB-shootdown IPIs and RCU/SCHED
+    softirqs, tripling `rej_irq` (`4.32% -> 13.14%`) and `hd_irq` warm-home
+    rejections (`0.19% -> 0.58%`) and evicting fixed homes off normal cores.
+    Open for follow-up investigation (higher threshold, sustained-spike gating,
+    or hardirq-only separation).
+
+---
+
 ## 2026-12-27 · scx_cake 1.4.9 on nightly (`17c13fe7d`)
 
 Landed and pushed to `origin/RitzDaCat/scx_cake-nightly` (`17c13fe7d`, release
