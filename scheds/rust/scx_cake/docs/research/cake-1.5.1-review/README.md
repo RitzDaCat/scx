@@ -199,6 +199,38 @@ Captured passively across 15 s live-play windows (`LortGame-Win64-Shipping.exe`,
 | `scx_cosmos 1.1.8` | **53.48** | 5.29 / 280 | **0.35** | 7.54 | — | 94.43% / 12.38 M/s (`2.3×` worse) |
 | `scx_lavd 1.1.5` | 113.31 | 4.80 / **104** | 0.77 | 6.50 | — | 93.79% / 6.61 M/s |
 
+### 4d. External Dual-CCD X3D Tester Verification (`Ryzen 9 9950X3D + RTX 5090`, `DOOM: The Dark Ages`)
+
+External tester capture on `Ryzen 9 9950X3D` (`16C/32T`, Dual-CCD X3D) + `RTX 5090` (`98.5–98.7%`
+GPU load @ `2,891 MHz`, Linux `7.4.0-6-cachyos`, `performance` governor, ~97.2 s *Uprising*
+route, ~15,500–15,800 frames, `45%` mean / `60%` peak CPU = `14.4–19.2` active threads):
+
+| Build / Pass | `97%` Near-Max | Time-Avg FPS | `1% Low` (`1000/p99`) | `0.1% Low` (`1000/p99.9`) | Frames `> 8 ms` | Mean `\|ΔFT\|` Jitter |
+|---|---:|---:|---:|---:|---:|---:|
+| `Cake 1.5.0` (historical report) | 194.41 | 155.97 | 119.01 | — | — | 0.614 ms |
+| `Cake 1.4.7` (historical report) | 193.36 | 162.89 | 131.03 | — | — | 0.375 ms |
+| `Cake 1.4.7` (same-session `13:18:36`) | 192.62 | 160.65 | 126.35 | 101.68 | 127 | 0.390 ms |
+| `Cake 1.5.1` (`d55f59359`, Run 1 cold `12:56:15`) | 194.33 | 160.44 | 126.25 | 104.45 | 135 | 0.419 ms |
+| **`Cake 1.5.1` (`d55f59359`, Run 2 warm `13:11:23`)** | **195.33** | **162.64** | **129.88** | **112.53** | **75 (-41%)** | **0.389 ms** |
+
+Ten-second window comparison between `1.5.1` (`13:11:23`) and `1.4.7` (`13:18:36`) exposed four
+remaining Infinity-Fabric cross-CCD leaks when active thread count crossed `12–17` threads,
+which were immediately closed in the follow-up `1.5.1` revision:
+1. **Same-`tgid` Fixed-Home SMT-sibling sharing (`cake_home_tgid`, `cake_home_blocks_task`):**
+   keeps primary Fixed-Home CPUs (`cake_home_owners`) exclusive and blocks external processes
+   (`clang++`, `Discord`, browsers) from both threads, while letting threads of the *same* game
+   (`same tgid`, `nice <= 0`) use all 16 V-Cache threads of CCD0 before spilling to CCD1.
+2. **X3D Return-to-V-Cache Magnet (`cake_pref_llc_has_room`, `cake_claim_warm_multi`):**
+   prevents secondary-CCD warm-home stickiness after a `> 16`-thread spike by pulling exiled
+   same-`tgid` game and stage threads back onto `cake_llc_pref_word` as soon as V-Cache room
+   opens, plus cross-LLC `tprev` fallback and direct `cake_enqueue_wake` routing for `PF_IDLE`
+   unplaced wakeups.
+3. **Non-hog stage `keep_running` yield (`cake_keep_beats_wake`):** yields slice-expired tasks
+   to any waiting `nice <= 0` non-hog (`< 1.5 ms` burst) pool waiter (`800–1,400 us` idTech 8 /
+   UE5 stage workers), while continuing to hold off `>= 1.5 ms` compute hogs.
+4. **Multi-LLC late idle-word refresh:** runs `cake_claim_warm`'s late per-LLC `cake_own_idle[llc]`
+   refresh on multi-CCD hosts as well as single-CCD hosts.
+
 ---
 
 ## 5. Zen 5 4-tier L1D PMU & hydraulic census X-Ray
