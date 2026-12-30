@@ -73,13 +73,13 @@ flowchart LR
     W["Task wakes"]
 
     subgraph FAST["Fast Path (select_cpu)"]
-        S["Fixed Home / Handoff / Seat / Warm / Clean Idle"]
+        S["Fixed Home / Seat / Warm / LLC Clean Idle"]
     end
 
     subgraph SLOW["Contention & Steal Path"]
         E["enqueue"]
         Q["Owner Queue or LLC Wake Pool"]
-        D["dispatch (oldest vtime)"]
+        D["dispatch (smooth slice margin & bounded keep)"]
         E --> Q --> D
     end
 
@@ -89,38 +89,46 @@ flowchart LR
     W --> S
     S -->|"idle claimed"| L
     S -->|"no idle CPU"| E
-    E -->|"preempt"| L
+    E -->|"preempt / idle claim"| L
     D --> L
     L --> R
     R -->|"slice used up"| E
 ```
 
 1. **Direct idle placement:** when a task wakes, Cake tries to anchor it on its
-   Fixed Home, hand it off serially, retake its Seat, reuse its warm CPU, or
-   claim a clean idle CPU. If claimed, it runs there next with zero queue wait.
+   Fixed Home, retake its Seat, reuse its warm CPU, or claim a clean shallow-idle
+   CPU from its LLC's sharded idle word (`C1 < C2 < C3`). If claimed, it runs
+   there next with zero queue wait.
 2. **Contention routing:** if no CPU took the wake immediately, `enqueue`
    preempts an occupant whose turn is up (shielding elevated-nice and
-   Fixed-Home anchors) or places the task in its LLC wake pool or CPU owner
-   queue. A task pinned to one CPU goes straight to its local DSQ when its
-   owner queue is empty and the CPU is idle or preemptible.
-3. **Slice expiry:** a task that uses up its slice returns to its CPU's owner
-   queue.
+   Fixed-Home anchors while fast-preempting compute hogs for interactive frames)
+   or places the task in its LLC wake pool or CPU owner queue. A task pinned to
+   one CPU goes straight to its local DSQ when its owner queue is empty and the
+   CPU is idle or preemptible.
+3. **Slice expiry & hog eviction:** a task that uses up its slice returns to its
+   CPU's owner queue (or claims a free idle CPU if displaced), while compute
+   hogs running on active Fixed-Home cores are evicted to the LLC wake pool with
+   a `+1.5 ms` non-compounding `vtime` horizon.
 4. **Work-conserving dispatch:** a CPU needing work takes remote LLC offers
-   first, then its own queue or LLC pool (oldest `vtime` first), deflects work
-   away from active Fixed-Home/seat cores when a free peer exists, and steals
-   from other owner queues in cache-topology order last.
+   first, chooses between its own queue and LLC pool via a smooth
+   burst-proportional `min(own->slice, 3 ms)` margin, deflects pool work away
+   from active Fixed-Home/seat cores when a free peer exists, steals from other
+   owner queues and same-NUMA pools in cache-topology order, and bounds
+   `keep_running` whenever interactive or higher-priority work waits.
 5. **Cooperative yields:** a task calling `sched_yield` keeps its slice unless
    work is waiting for its CPU.
 
 **Placement & IRQ awareness:** Placement weighs a warm cache, whole idle cores,
-SMT siblings, big cores first on hybrid CPUs, platform core ranking, and IRQ
-load (measured IRQ+softirq share, live in-handler depth, and imminent tick).
+SMT siblings, big cores first on hybrid CPUs, `C1 < C2 < C3` cpuidle exit cost,
+platform core ranking, and IRQ load (periodic `bpf_timer` `kernel_cpustat`
+IRQ+softirq share with zero per-IRQ tracepoint hooks, plus imminent tick).
 
 **Self-sizing slices:** Slice length comes from the task's own run time, age,
 and voluntary switches. Wake-protection uses the startup-calibrated floor
-(`512` to `4096 ns`), while execution grants enforce a `32.8 us` floor
-(`750 us` for Fixed-Home wakes) and cap at `1.5 ms` (`750 us` for compute
-tasks). Kernel threads placed directly receive a flat `3 ms`.
+(`512` to `4096 ns`, capped at `~47 us` when an interactive wake preempts a
+compute hog), while execution grants enforce a `262.1 us` floor (`750 us` for
+Fixed-Home wakes) and cap at `1.5 ms` (`750..375 us` tapered by LLC pool depth
+for compute hogs). Kernel threads placed directly receive a flat `3 ms`.
 
 The complete policy, with every route and threshold, is documented in
 [DESIGN.md](./DESIGN.md#where-work-goes).
@@ -138,7 +146,7 @@ The complete policy, with every route and threshold, is documented in
 | Virtual runtime | CPU time scaled by nice weight; queues are ordered by it, oldest first |
 | Slice | how long a task may run before the scheduler looks again |
 | Seat | a CPU that a pipeline-stage task — one whose mean burst meets the calibrated seat-burst threshold (`64` to `256 us`) — returns to; a preference, not a reservation |
-| Fixed home | a physical core anchored to a busy, unpinned, normal-or-elevated priority thread on one-word hosts; under heavy worker-pool crowding, switches to a Tier-1 cap (25% of cores) for the dominant frame/render threads |
+| Fixed home | a physical core in the active gaming tier anchored to a busy, non-hog, unpinned `nice <= 0` thread (`50%` of gaming-tier physical cores below `87.5%` logical tier saturation; tightens to a `25%` `heavy_only` cap for dominant `nice < 0` and heavy frame/render threads under full saturation) |
 
 </details>
 
@@ -150,14 +158,14 @@ Each step in the pipeline maps to a `sched_ext` callback in
 
 | Callback | The kernel calls it when | Cake |
 |---|---|---|
-| `cake_select_cpu` | a task that may run on more than one CPU wakes | fixed home, serial handoff, seat retake, warm home, or idle claim |
-| `cake_enqueue` | a task becomes runnable and was not placed | picks the route in step 2 |
+| `cake_select_cpu` | a task that may run on more than one CPU wakes | fixed home, seat retake, warm home, or per-LLC shallow-first idle claim |
+| `cake_enqueue` | a task becomes runnable and was not placed | picks the route in step 2 (including hog eviction & priority-aware preempt) |
 | `cake_dispatch` | a CPU's local DSQ is empty | moves work as in step 4 |
 | `cake_yield` | a task calls `sched_yield` | keeps or zeroes the slice |
-| `cake_running`, `cake_stopping` | a task starts or stops running | stamps the run, advances the frontier locklessly, charges virtual runtime, and samples fixed homes |
+| `cake_running`, `cake_stopping` | a task starts or stops running | stamps the run, advances the frontier locklessly, charges virtual runtime, samples fixed homes, and ticks the 4 Hz logical saturation census |
 | `cake_init_task` | a task is forked, or Cake attaches | creates the task's storage record while no rq lock is held |
 | `cake_cpu_release` | a higher scheduling class takes the CPU | re-enqueues waiting local tasks and kicks an idle CPU to serve the owner queue when possible |
-| `cake_update_idle` | a CPU goes idle or wakes | serves pool work that arrived as it went idle; keeps Cake's idle word, or tracks idle CPUs past ID 63 on wide hosts |
+| `cake_update_idle` | a CPU goes idle or wakes | serves pool work that arrived as it went idle; keeps Cake's per-LLC idle word, or tracks idle CPUs past ID 63 on wide hosts |
 
 </details>
 
@@ -171,10 +179,11 @@ its thresholds to the host:
 
 | Platform | Automatic behavior (zero flags) |
 |---|---|
-| **AMD X3D / Multi-CCD** | Detects asymmetric L3 cache sizes and BIOS X3D/preferred-core mode; anchors Fixed Homes and stage tasks onto the preferred CCD. |
-| **Intel Hybrid (P / E / LP-E)** | Reads kernel core classes (`cpu_core`, `cpu_atom`, `cpu_lowpower`) and CPPC preferred-core ranks; prioritizes P-cores, whole idle cores, and clean non-IRQ cores first. |
-| **Desktop & Workstation (0–63 CPUs)** | Uses Cake's lockless 64-bit idle word, per-LLC wake pools (up to 16 LLCs), Fixed Homes, and Seats with zero builtin-idle overhead. |
-| **Wide Hosts (>64 CPUs)** | Automatically falls back to the kernel idle picker and scales cleanly up to 1,024 CPU IDs with cache-aware steal rings (IDs `0–127`). |
+| **AMD Single-CCD & X3D Multi-CCD** (`7800X3D`, `9800X3D`, `7950X3D`, `9950X3D`) | Detects asymmetric L3 sizes and BIOS X3D/preferred-core mode; scopes Fixed-Home budgets (`50%` normal / `25%` saturated) and logical saturation to the active X3D CCD while isolating idle words (`128 B` per CCD) for zero cross-CCD cache bouncing. |
+| **AMD Symmetric Multi-CCD** (`7900X`, `7950X`, `9900X`, `9950X`) | Scopes the Fixed-Home tier budget to a single CCD so dominant game threads stay inside one shared L3 domain while background compiles and workers spill cleanly across peer CCD pools. |
+| **Intel Hybrid — SMT & No-SMT** (`12600K–14900K`, `Core Ultra 245K–285K`) | Reads kernel core classes (`cpu_core`, `cpu_atom`, `cpu_lowpower`), `<130%` `cpu_capacity` splits, and coarsened CPPC ranks; scopes Fixed-Home budgets and saturation strictly to P-cores (SMT and singleton No-SMT safe) with rotated E-core overflow. |
+| **Mainstream, Handheld & Irregular-SMT (0–63 CPUs)** | Scales smoothly down to 4C/8T handhelds (Steam Deck) and 6C/12T desktops using exact per-CPU core masks (`cake_core_mates`), C1/C2/C3 cpuidle splitting, and zero builtin-idle overhead. |
+| **Wide Hosts (>64 CPUs)** | Automatically falls back to the kernel idle picker and scales cleanly up to 1,024 CPU IDs with NUMA-aware pool draining and cache-aware steal rings (IDs `0–127`). |
 
 ---
 
@@ -289,7 +298,7 @@ for testing and leaves once its test ends.
 | Flag | Default | Does |
 |---|---|---|
 | `--toggle NAME=0\|1` | | set a toggle; repeatable, the last one wins |
-| `--handoff-ns NS` | auto (`1464` fallback) | override the probed handoff floor (`32` to `750000 ns`), scaling serial handoff, sub-handoff, and deep-idle cutoffs (seat-burst scales from the cross-CPU probe when available) |
+| `--handoff-ns NS` | auto (`1464` fallback) | override the probed handoff floor (`32` to `750000 ns`), scaling sub-handoff and C2/C3 cpuidle cutoffs (seat-burst scales from the cross-CPU probe when available) |
 | `--native-bitops` | auto | require native CTZ/POPCNT; fail without them |
 | `--portable-bitops` | off | force portable CTZ/POPCNT |
 | `--kernel-signals off\|observe\|on` | `off` | patch 4: `observe` counts the signals, `on` also uses them for placement |

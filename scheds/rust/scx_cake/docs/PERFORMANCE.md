@@ -5,12 +5,25 @@ each pattern's kernel need (🐧 stock or 🧩 patch).
 
 ## 📊 Where results stand
 
-The [private idle word](#private-idle-word) with its claimed word (🐧) won in KovaaK's frames on
-stock 7.3.1 and tied in ShadowGate. Lean idle `lazy` (🧩), which it replaces, won the same way on
-the patched kernel. E1 (cached rq clock, 🐧 ≥ 6.14)
-and native bitops (🧩) win at ns/run; bitops showed no frame change, E1's game A/B is
-owed. Dated reports:
-[KovaaK's A/B 09-28](KOVAAKS_KICK_ABBA_2026-09-28.md) (nightly vs the previous cake) ·
+`scx_cake 1.5.1` (`d55f59359`, 🐧 stock 6.12+) unifies gaming-tier Fixed Homes, 128 B-isolated
+per-LLC sharded idle words, C1/C2/C3 shallow-first cpuidle ordering, pool-tapered compute-hog
+slices (`750..375 us` + `+1.5 ms` non-compounding horizon), priority/hog-aware wake preemption,
+retired per-IRQ tracepoints (`0 B`), and Core-7 register packing (`34` spills / `64` fills,
+`p80 = 0/0`). Across 1,700+ multi-load RitzGate, live Proton `LORT`, and Zen 5 PMU/census slots
+against `1.4.3`, `1.4.7`, `1.4.9`, `1.5.0`, `scx_cosmos 1.1.8`, and `scx_lavd 1.1.5`, `1.5.1`
+matches clean Quiet ceiling (~301 Avg / 274 1% low / 261 0.1% low FPS, `< 4.0 ms` max), cuts
+loaded BPF CPU cost `14–16%` below `1.4.7`, and lifts `heavy16` (`16 x nice 0`) to
+`293.7–296.9 Avg / 223.8–229.3 1% low / 203.6–208.0 0.1% low FPS` (`+68–76 FPS` over
+`1.4.3`/`1.4.7`/`scx_lavd`, `+46–50 FPS` over `scx_cosmos`), ranking **#1** in the 140-scenario
+CakeFormer world-model ([1.5.1 review](research/cake-1.5.1-review/README.md)).
+
+Earlier milestones: the [private idle word](#private-idle-word) with its claimed word (🐧) won in
+KovaaK's frames on stock 7.3.1 and tied in ShadowGate; lean idle `lazy` (🧩), which it replaced,
+won the same way on the patched kernel; E1 (cached rq clock, 🐧 ≥ 6.14) and native bitops (🧩)
+win at ns/run. Dated reports:
+[1.5.1 multi-load & world-model review](research/cake-1.5.1-review/README.md) ·
+[1.4.7 nightly review](research/cake-1.4.7-review/README.md) ·
+[KovaaK's A/B 09-28](KOVAAKS_KICK_ABBA_2026-09-28.md) ·
 [EEVDF gate 07-04](archive/EEVDF_GATE_2026-07-04.md) (historical).
 
 ## 🧪 Method
@@ -19,28 +32,36 @@ owed. Dated reports:
 |---|---|
 | Host | AMD Ryzen 7 9800X3D (8 cores / 16 threads, one CCD, 96 MiB L3); kernel, governor and boot identity come from each run's metadata |
 | Levels | as in `CLAUDE.md`: game frames > appsim frames > callback ns/run > static counts; decide by the highest level measured |
-| Slots | rotate arm order (A-B-B-A; A-B-C-C-B-A for three arms): slot position dominates frame tails · about 6 × 20 s slots per condition, at most 5 min per run |
-| Noise | `noise_class` and `external_cpu_avg_pct` recorded per run as covariates, never filtered · mismatched pairs discarded · overlapping ranges are a tie |
-| Identity | numbers come from the receipted harness (exact binary and BPF hashes); a plain local build runs fine, but its numbers are not comparable |
-| Games | record CPU- or GPU-limited (KovaaK's uncapped at low resolution is CPU-limited; an FPS cap or high resolution makes it GPU-limited) |
+| Load spectrum | evaluate every gaming change across **all four OS co-load tiers** (plus live desktop audio/Discord): `Quiet` (`0` stressors), `nice +19` background compile/cook (`4–8` workers), `nice 0` normal background work (`4` workers / gamedev editor), and `heavy16` extreme saturation (`16 x nice 0` workers = `100%` logical oversubscription). Optimizing Quiet alone hides overload cliffs; optimizing `heavy16` alone can over-trigger `heavy_only` under light `nice +19`/`nice 0` load |
+| Two-phase separation | **Phase 1 (Clean Frame Score):** `probe=0`, `bpf_stats_enabled=0`, `sched_schedstats=0` — pure MangoHud / engine frame timestamps with zero instrumentation perturbation. **Phase 2 (Hydraulic X-Ray):** `probe=1`, `bpf_stats_enabled=1`, `sched_schedstats=1`, plus Zen 5 `:k`/`:u` 4-tier L1D fill-source (`L1 + L2 + L3 + DRAM = 100%`) and `STLI` store-to-load forward stall PMUs, per-role `RHIThread`/`RenderThread`/`GameThread` schedstat waits, and full `loader.log` detach census (parsed directly from `loader.log`, never truncated stdout summaries) |
+| Slots | rotate arm order (A-B-B-A; Latin square / mirrored blocks for multi-arm ladders): slot position dominates frame tails · about 4–6 × 20 s slots per condition (10 s settle + 20 s capture) |
+| Bimodal launch stratification | some UE5 Shipping scenes (e.g. RitzGate `L_Palace` 15-bot TDM) exhibit two discrete deterministic AI/spawn simulation plateaus per process launch (`HI ~299–302 FPS` vs `LO ~281–284 FPS`). Always report both pooled means and stratified `HI` / `LO` counts + means so an arm landing `4/4 HI` is never misread as a `+15 FPS` scheduler gain over an arm landing `0/4 HI` |
+| Noise & realtime covariates | `noise_class`, `external_cpu_avg_pct`, and 1 Hz `/proc/stat` + MangoHud time-aligned bins recorded per run as covariates, never filtered · fit pass- + realtime-load-adjusted OLS / bootstrap CIs when background jobs ramp mid-sweep · overlapping ranges are a tie |
+| Identity | numbers come from the receipted harness (exact binary SHA-256 printed at attach and BPF hashes); a plain local build runs fine, but its numbers are not comparable |
+| Games | record CPU- or GPU-limited (KovaaK's uncapped at low resolution and RitzGate 720p `IMMEDIATE` at ~72% GPU are CPU-limited; an FPS cap or 4K native makes a title GPU-limited) |
 | Futex | tag the mode: an unidentified host variable moves futex throughput several-fold between sessions with the same binary and boot |
 
 **Before publishing a result:** identity and binary hash verified before any number is
-read · noise class and outside CPU load reported · game changes screened on
-severe-frame ratio and scored on 0.1 % low and p99.9 − median · regressions reported as
-fully as wins.
+read · noise class, outside CPU load, and `HI/LO` launch split reported across the 4-tier load
+spectrum · game changes screened on severe-frame count (`>4.5 ms`, `>5.0 ms`) and scored on
+`1%` low, `0.1%` low, and `p99.9 − median` · regressions and negative-space ablations reported
+as fully as wins.
 
 ---
 
 ## Private idle word
 
-On a host whose present CPU ids fit in 64 bits, cake keeps really idle CPUs in one BPF-owned word,
-claims them with an inline atomic on a second word on the same cache line, and turns the kernel's
-idle masks off. A claimed core still reads as whole until that CPU runs, the placement lean idle
-`lazy` gave only on the patched kernel. Wide hosts keep the kernel's masks and picker. The idea comes
-from Andrea Righi's `lib/cid_idle.h`, [credited here](../ACCREDITATION.md). The mechanism is in
-[DESIGN.md](../DESIGN.md#hardware-discovery) and the attribution in
-[STATE.md](../STATE.md#2026-11-07--private-idle-word-and-claimed-word-land-g103-g104).
+On a host whose present CPU ids fit in 64 bits, cake keeps really idle CPUs in BPF-owned words,
+claims them with an inline bounded CAS, and turns the kernel's builtin idle masks off. Originally
+landed in `1.3.1` (§G103) as a single cache-line pair (`idle` + `claimed`), `1.5.1` evolves this
+into **128 B-isolated per-LLC claimable idle words** (`cake_own_idle[MAX_LLCS]`) so multi-CCD hosts
+incur zero cross-CCD cache-line RFOs, splits cpuidle preference into `C1 < C2 < C3`, and packs
+Core-7 callbacks down to `34` spills / `64` fills (`p80 = 0/0`). Wide hosts (`> 64` CPU IDs) keep
+the kernel's masks and picker. The original single-word idea comes from Andrea Righi's
+`lib/cid_idle.h`, [credited here](../ACCREDITATION.md). The current mechanism is in
+[DESIGN.md](../DESIGN.md#hardware-discovery), the `1.5.1` multi-load measurements are in the
+[1.5.1 review](research/cake-1.5.1-review/README.md), and the historical `1.3.1` attribution is in
+[STATE.md](../STATE.md#pattern-ledger) (tables preserved below).
 
 Measured on a 9800X3D on stock `7.3.1-1-cachyos`: nightly `c98fe0e31` against the landing
 `867e5a8c1`, both 1.3.1, in mirrored pairs of 20 s windows. Every slot was valid with noise class

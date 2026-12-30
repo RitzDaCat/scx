@@ -22,7 +22,7 @@ flowchart LR
 | 📜 Rules | repository-root `CLAUDE.md` (local) |
 | 📏 Measurement method | [PERFORMANCE](PERFORMANCE.md) |
 | 💲 Instruction and kernel-call costs | [cost audit](AUDIT_OPERATION_COST_2026-09-15.md) |
-| 🧩 Kernel patch research | [research index](research/README.md) |
+| 🧩 Kernel patch & policy research | [research index](research/README.md) · [1.5.1 multi-load & world-model review](research/cake-1.5.1-review/README.md) · [1.4.7 review](research/cake-1.4.7-review/README.md) |
 | 🎮 Sep 28 nightly game evidence | [KovaaK's A/B](KOVAAKS_KICK_ABBA_2026-09-28.md) |
 | 🛠️ Tools | [bench](../bench/README.md) · [TOOLING](TOOLING.md) |
 | 🗂️ Folders and local-only files | [STRUCTURE](STRUCTURE.md) |

@@ -1,9 +1,10 @@
 # scx_cake tooling
 
-Measurement tools on the dev box (9800X3D), checked against disk 2026-10-20. Paths are
-in-tree `bench/` or the sibling `scx_cake_bench` repo. Tiers: **validity** (is the arm
-what it claims), **diagnostic** (why), **score** (a number to keep). Never sudo; use the
-scoped helpers (`sudo -n -l`). Start with `cakebench`.
+Measurement tools on the dev box (9800X3D), checked against disk 2026-12-30. Paths are
+in-tree `bench/`, the sibling `scx_cake_bench` repo, or the sibling `cakeformer` world-model
+repo. Tiers: **validity** (is the arm what it claims), **diagnostic** (why), **score** (a
+number to keep), **model** (offline counterfactual ranking). Never sudo; use the scoped
+helpers (`sudo -n -l`). Start with `cakebench`.
 
 🗑️ Gone from disk and never in git (checked 2026-10-20): the `scx_cake_bench/runs/`
 tools of `overnight_game_20260901` (hold_timing, sib_overlap, thread_cores, sys_ab,
@@ -30,7 +31,9 @@ idleatwake, framecap, frameautopsy, placeaudit), `mini_20260904` (mini, cycload)
 | `bench/rt_displace_capture.sh` + `rt_displace.py` | 30 s trace for §G93: RT holds of game threads, hop vs stay, the burst after | `bench/rt_displace_capture.sh 30` (tracefs readable, schedstats on) · `rt_displace.py -i perf.data --tids sched_a.txt --main TID` | diagnostic |
 | `bench/frame_attrib.py` | per MangoHud frame: run / RT hold / preempt / wait / block ms, hops, compositor burst; slow frames classed | `frame_attrib.py --log mangohud.csv -i perf.data --main TID --kwin TID [--log-start S]` | diagnostic |
 | `bench/scx_cake_thread_profile.py` · `gameprobe.py` · `scx_cake_smt_residency.py` | thread roster, run/wait, wake graph · live sibling occupancy of the game stages | see docstrings; run while the game is up | diagnostic |
-| `bench/fnspills.py` | stack spills per BPF function | `python3 bench/fnspills.py <scx>/target/release/build/scx_cake-*/out/bpf.bpf.o` | attribution |
+| `bench/fnspills.py` · `bench/call_depth.py` | stack spills/fills and max call-chain depth (≤ 8 frames) per BPF function | `python3 bench/fnspills.py <scx>/target/release/build/scx_cake/*/out/bpf.bpf.o` (Cargo 1.85+ layout) | attribution / validity |
+| `runs/ritzgate_clean_4arm_20261229/run_spectrum.py` · `plumbing_xray.py` | 4-tier (`Quiet`, `nice +19`, `nice 0`, `heavy16`) clean MangoHud frame sweeps + Phase-2 Zen 5 4-tier L1D/STLI PMU, RHI/Render schedstat wait, full `loader.log` census, and Core-7 JIT/spill X-Ray | see [1.5.1 review](research/cake-1.5.1-review/README.md); tears down `sched_ext`, `bpf_stats`, and `schedstats` automatically on exit | score / diagnostic |
+| `cakeformer` (sibling repo) | CPU-only 8-token SwiGLU Causal Transformer trained on `4,543` episodes / `17` domains / `7,339` pairs; evaluates 140 consumer CPU × OS-load × engine scenarios offline | `CUDA_VISIBLE_DEVICES="" nice -n 19 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python3 -m cakeformer.train_and_explore` | model |
 | `bench/cakeload.c` | named CPU load (comm `cakeload`) for a saturated wake test | build first: `cc -O2 -o <scx>/target/cakeload bench/cakeload.c`, run `cakeload <threads> <pidfile>` | diagnostic |
 
 `percpu_wake.py`, `wake_maxdecomp.py`, `gameprobe.py`, `scx_cake_smt_residency.py` and
@@ -52,6 +55,7 @@ idleatwake, framecap, frameautopsy, placeaudit), `mini_20260904` (mini, cycload)
 |---|
 | Validity before value: scheduler identity from the log, binary from the receipt |
 | No builds or agents during a live capture (a build in a slot contaminated cycle 32 on 2026-09-02) |
-| Rotate arms (A B B A, A B C C B A): slot position moves tails as much as the scheduler |
-| Noise is a covariate shared by every arm of a rotation, never a gate; record it |
+| Rotate arms (A B B A, Latin square): slot position and bimodal launch states (`HI/LO`) move tails as much as the scheduler |
+| Test across the 4-tier OS load spectrum (`Quiet`, `nice +19`, `nice 0`, `heavy16`), separating clean frame runs (`probe=0, stats=0`) from PMU/census X-Ray passes |
+| Noise is a covariate shared by every arm of a rotation, never a gate; record 1 Hz external CPU alongside frames |
 | p99.9 needs frames: an 8 s slot has 5 frames in the 0.1 % band; use 20 s slots or accumulate |

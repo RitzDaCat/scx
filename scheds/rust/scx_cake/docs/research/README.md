@@ -1,5 +1,11 @@
 # Research and experimental patches
 
+The [Cake 1.5.1 multi-load, hydraulic X-Ray & world-model review](cake-1.5.1-review/README.md)
+documents the 1,700+ multi-load gaming, Zen 5 4-tier L1D/STLI PMU, and `loader.log` census
+campaign behind `v1.5.1` (`d55f59359`), maps the unified gaming-tier architecture across
+single-CCD, symmetric/X3D dual-CCD, and Intel hybrid SMT/no-SMT CPUs, cuts Core-7 spills/fills
+to `34/64` (`p80 = 0/0`), and summarizes the 4,543-episode **CakeFormer** world-model.
+
 The [Cake 1.4.7 nightly review](cake-1.4.7-review/README.md) traces the
 December 11 ShadowGate builds, measures the change in nanoseconds per frame
 and gives reproducers for the queue and verifier findings.
@@ -17,6 +23,8 @@ need. This page indexes the investigations. Kernel patches now ship per feature 
 
 | | Investigation | Status | Start here |
 |---|---|---|---|
+| ✅ | 🐧 **Cake 1.5.1 multi-load, hydraulic X-Ray & CakeFormer world-model** | default on `RitzDaCat/scx_cake-nightly` (`d55f59359`): gaming-tier homes + 4 Hz logical saturation census, LLC-sharded idle words + C1/C2/C3 split, `262 us` exec floor + `750..375 us` hog taper + `+1.5 ms` horizon, Core-7 `34/64` (`p80 = 0/0`) & retired IRQ tracepoints (`0 B`), `#1` across 4-tier load spectrum & 140 CakeFormer scenarios | [1.5.1 review](cake-1.5.1-review/README.md) |
+| ✅ | 🐧 Cake 1.4.7 nightly review (handoff calibration, queue & LTS reproducers) | landed `e886c3d2e365`; queue credit, IRQ minority cap, and LTS verifier items closed by `1.4.8..1.5.1` | [1.4.7 review](cake-1.4.7-review/README.md) |
 | ✅ | 🧩 Kernel patch: scalar kfuncs, fastcall, bounds, DSQ index, wake signals | ran on 7.2.9-custom; native CTZ/POPCNT default · fastcall, bounds ➖ · DSQ index untested · signals tag nothing on KWin + NVIDIA | [JIT prototype](https://github.com/RitzDaCat/experimental-patches/blob/main/kernel/sched-ext/research/jit-bitops-prototype/README.md) · [full patch](https://github.com/RitzDaCat/experimental-patches/blob/main/kernel/sched-ext/research/jit-bitops-prototype/0001-cake-kernel-full-signals-experimental-cachyos-7.2.8.patch) |
 | ✅ | 🧩 All-in-one patch + lean idle claim (K1–K4) | ran from 10-11; `lazy` default since 10-12 | [patch](https://github.com/RitzDaCat/experimental-patches/blob/main/kernel/sched-ext/research/jit-bitops-prototype/0001-cake-kernel-full-signals-idle-experimental-cachyos-7.2.9.patch) (sections in its header) |
 | 🧪 | Cake/kernel caching | source review; DSQ direct index built into the patch | [cache review](https://github.com/RitzDaCat/experimental-patches/blob/main/kernel/sched-ext/research/jit-bitops-prototype/CACHE_HOTPATH_REVIEW_2026-10-02.md) |

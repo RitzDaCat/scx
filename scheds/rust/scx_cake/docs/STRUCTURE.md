@@ -1,6 +1,6 @@
 # Cake layout
 
-Where things live (checked 2026-12-27). Tracked files: `git ls-files scheds/rust/scx_cake`.
+Where things live (checked 2026-12-30). Tracked files: `git ls-files scheds/rust/scx_cake`.
 
 | Location | Holds |
 |---|---|
@@ -16,12 +16,15 @@ Where things live (checked 2026-12-27). Tracked files: `git ls-files scheds/rust
 | `../../../cakebench` | benchmark entry point; runs the sibling `scx_cake_bench` repo |
 | `../../../target/` | builds and test arms (`cake_receipt_builds/`) |
 | `scx_cake_bench/` (sibling repo) | measurement tools, `runs/` raw data, `history/` |
+| `cakeformer/` (sibling repo) | offline CPU-only Causal Transformer world-model ingesting `scx` AST/JIT + `scx_cake_bench` multi-load game/PMU/census history |
 
 ```mermaid
 flowchart LR
     S["src + workspace lib"] --> B["cargo / build.rs"] --> T["test arm in target/"]
     K["experimental-patches kernel"] --> H
     T --> H["cakebench to scx_cake_bench"] --> R["runs/: raw data"] --> ST["STATE: conclusions"] --> D["README, DESIGN"]
+    S --> CF["cakeformer: offline world-model"]
+    R --> CF
 ```
 
 **Local only** (ignored, a clone lacks them): `.codegraph/` (generated source index),

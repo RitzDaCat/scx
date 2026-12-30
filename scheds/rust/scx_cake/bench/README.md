@@ -10,8 +10,8 @@ pipeline. Ignored local tools a clone lacks are listed in [STRUCTURE](../docs/ST
 | Files | Purpose and limit |
 |---|---|
 | `comment_lint.py` | stale names, duplicate comments, comment density (ceiling 0.20) and block format |
-| `call_depth.py` | deepest call chain per program against the eight-frame verifier limit of 6.13 to 6.18; this host's kernel accepts more, so run it before a push |
-| `fnspills.py` | per-function BPF stack spills; not runtime cost |
+| `call_depth.py` | deepest call chain per program against the eight-frame verifier limit of 6.13 to 6.18 (`target/release/build/scx_cake/*/out/bpf.bpf.o`); this host's kernel accepts more, so run it before a push |
+| `fnspills.py` | per-function BPF stack spills and fills (`Core-7` `p80 = 0/0` in `1.5.1`); build attribution, not runtime cost |
 | `review_regressions.py`, `review_regressions.c` | extract scheduler functions into deterministic helper models; the C no longer compiles against current source |
 | `topology_regressions.py`, `topology_regressions.c` | offline topology and policy cases using that extractor; stops on functions that no longer exist |
 | `pool_mark_ordering.py` | queue-mark interleaving model; not a kernel concurrency proof |
@@ -36,7 +36,10 @@ acceptance, live safety nor game performance.
 | `wakeclock.py` | shared wake-to-run pairing: first wake wins, a wake that lands while the task still runs is dropped |
 
 Captures and reports go to `scx_cake_bench/runs/` with source, binary, boot and workload
-identity; generated models go to the scx `target/`; nothing next to these scripts.
+identity; generated models go to the scx `target/`; nothing next to these scripts. Offline
+cross-corpus learning and 140-scenario consumer topology/load/engine counterfactual ranking
+live in the sibling `cakeformer` repository ([1.5.1 review](../docs/research/cake-1.5.1-review/README.md#7-cakeformer-world-model)),
+which never replaces receipted hardware A/Bs.
 
 The JIT primitive experiment has its own
 [runner](https://github.com/RitzDaCat/experimental-patches/blob/main/kernel/sched-ext/research/jit-bitops-prototype/README.md);
