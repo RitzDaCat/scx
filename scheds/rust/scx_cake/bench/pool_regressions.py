@@ -19,7 +19,8 @@ def main():
         "cake_pool_serve_recover", "cake_pool_serve_rollback", "cake_pool_serve",
         "cake_pool_unserved_heal", "cake_pool_unserved", "cake_pool_pending_dec", "cake_pool_tag",
         "cake_wake_mark_retire",
-        "cake_pool_retire", "cake_pool_retire_task", "cake_pool_seen", "cake_pool_insert",
+        "cake_pool_retire", "cake_pool_retire_task", "cake_pool_seen", "cake_horizon_unbias",
+        "cake_pool_insert",
         "cake_quiescent", "cake_idle_interlock",
     ]
     with tempfile.TemporaryDirectory(prefix="cake-pool-test-") as directory:

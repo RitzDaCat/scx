@@ -31,7 +31,7 @@ enum consts {
 
 	PERIOD_SLICE_CAP_SHIFT		= 1,
 	CAKE_GRANT_CAP_NS	= SLICE_NS >> PERIOD_SLICE_CAP_SHIFT,	/* longest computed grant */
-	CAKE_EXEC_SLICE_FLOOR_NS	= 32768,	/* execution slice floor (~32.8us, tag-aligned) */
+	CAKE_EXEC_SLICE_FLOOR_NS	= 262144,	/* execution slice floor (~262.1us, 1<<18, tag-aligned) */
 
 	CAKE_RATIO_SHIFT		= 16,	/* wait:run cross-multiply pre-scale; it cancels */
 
@@ -77,9 +77,9 @@ enum consts {
 	HOME_CENSUS_WINDOWS	= 4,			/* share windows per busy-thread census */
 	HOME_ON_DIV		= 5,			/* a home at 1/5 of a CPU */
 	HOME_OFF_DIV		= 10,			/* given up under 1/10 */
-	HOME_HEAVY_ON_NUM	= 11,			/* crowded Tier-1 home at 11/20 (55%) of a CPU */
-	HOME_HEAVY_ON_DEN	= 20,			/* Tier-1 claim denominator */
-	HOME_HEAVY_OFF_NUM	= 9,			/* Tier-1 drop numerator (9/20 = 45%) */
+	HOME_HEAVY_ON_NUM	= 1,			/* Tier-1 fixed home at 1/4 (25%) of a CPU */
+	HOME_HEAVY_ON_DEN	= 4,			/* Tier-1 claim denominator */
+	HOME_HEAVY_OFF_NUM	= 3,			/* Tier-1 drop numerator (3/20 = 15%) */
 	HOME_HEAVY_OFF_DEN	= 20,			/* Tier-1 drop denominator */
 	HOME_STALE_NS		= 2000 * NSEC_PER_MSEC,	/* an unsampled home may be taken */
 	CLAIM_TRIES_MIN		= 4,		/* idle bits tried per claim; scales with the die */
@@ -98,7 +98,11 @@ enum consts {
 	CAKE_HIST_KINDS		= 4,		/* hop, handoff quantum, burst; power of two */
 	RATE_FLOOR_SHIFT	= 4,		/* F rises >= 2^-this ns per ns: see asserts */
 	FRONTIER_GRAIN_NS	= 1 << 16,	/* 65 us frontier steps: readers use slice scale */
-	CAKE_POOL_TAG_MASK	= 0x1f,		/* slice tag: pool + 1 <= MAX_LLCS; lose <= 31 ns */
+	CAKE_POOL_TAG_MASK	= 0x1f,		/* slice bits 0..4: pool + 1 <= MAX_LLCS */
+	CAKE_HORIZON_TAG	= 0x20,		/* slice bit 5: +CAKE_HOG_HORIZON_NS vtime bias active */
+	CAKE_SLICE_TAG_MASK	= 0x3f,		/* all slice tag bits (0..5); lose <= 63 ns */
+	CAKE_HOG_HORIZON_NS	= SLICE_NS >> 1, /* 1.5 ms zero-compounding hog deferral horizon */
+	CAKE_FLAT_SLICE_NS	= SLICE_NS & ~CAKE_SLICE_TAG_MASK, /* tag-clear kthread flat slice */
 	CAKE_SIGNAL_HOPS	= 6,		/* input tag: wakes inherited past the root wake */
 	CAKE_SIGNAL_LOG2_BANDS	= 32,		/* wake-to-run latency histogram bands, per cause */
 };
@@ -190,6 +194,7 @@ enum cake_stat {
 	CAKE_SITE_TACI_WARM,
 	CAKE_SITE_TACI_NOTIFY,
 	CAKE_SITE_TACI_PINNED,
+	CAKE_SITE_TACI_FIXED,
 	CAKE_SITE_PICK_IDLE,
 	CAKE_SITE_KICK,
 	CAKE_SITE_NRQ,
@@ -212,6 +217,7 @@ enum cake_stat {
 	CAKE_SITE_TACIW_WARM,
 	CAKE_SITE_TACIW_NOTIFY,
 	CAKE_SITE_TACIW_PINNED,
+	CAKE_SITE_TACIW_FIXED,
 	/* clock-pair sums (ns) around one call each; T_CAL is the empty pair. */
 	CAKE_SITE_T_NRQ,
 	CAKE_SITE_T_TACI,

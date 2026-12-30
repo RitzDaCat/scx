@@ -445,6 +445,95 @@ impl CorePerformanceLayout {
         tiers
     }
 
+    /// Coarsened narrow-host tiers for BPF idle ranking: merge cores sharing
+    /// `(core_class, effective_capacity)` whose `max_frequency_khz` is within 3%.
+    /// Equal-Fmax CPPC ranking noise collapses into one flat tier so the verifier
+    /// prunes `cake_rank_tier()` and avoids single-core wake funneling.
+    pub fn bpf_rank_words(&self) -> Vec<u64> {
+        if self
+            .cores
+            .iter()
+            .any(|c| c.identity.cpus.iter().any(|cpu| *cpu >= 64))
+        {
+            return Vec::new();
+        }
+        let mut ordered: Vec<&CorePerformance> = self.cores.iter().collect();
+        ordered.sort_by_key(|c| {
+            (
+                Reverse((c.core_class, c.effective_capacity, c.max_frequency_khz)),
+                Reverse(c.preference),
+                c.identity.id,
+            )
+        });
+        struct BpfRankTier {
+            class: Option<CoreClass>,
+            cap: Option<u32>,
+            anchor_fmax: Option<u32>,
+            word: u64,
+        }
+        let mut tiers: Vec<BpfRankTier> = Vec::new();
+        for c in ordered {
+            let freq = c.max_frequency_khz;
+            let same_tier = tiers.last().is_some_and(|t| {
+                t.class == c.core_class
+                    && t.cap == c.effective_capacity
+                    && match (t.anchor_fmax, freq) {
+                        (Some(hi), Some(lo)) => {
+                            let (mx, mn) = if hi >= lo { (hi, lo) } else { (lo, hi) };
+                            u64::from(mn) * 100 >= u64::from(mx) * 97
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            if !same_tier {
+                tiers.push(BpfRankTier {
+                    class: c.core_class,
+                    cap: c.effective_capacity,
+                    anchor_fmax: freq,
+                    word: 0,
+                });
+            }
+            if let Some(entry) = tiers.last_mut() {
+                for cpu in &c.identity.cpus {
+                    entry.word |= 1u64 << cpu;
+                }
+            }
+        }
+        tiers.into_iter().map(|t| t.word).collect()
+    }
+
+    /// Relative compute capacity (1..=1024) for hybrid vtime normalization;
+    /// returns 1024 on homogeneous hosts or when capacity data is unavailable.
+    pub fn cpu_capacity_scale(&self, cpu_id: usize) -> u16 {
+        let Some(max_cap) = self
+            .cores
+            .iter()
+            .filter_map(|c| c.effective_capacity.or(c.capacity))
+            .max()
+            .filter(|&cap| cap > 0)
+        else {
+            return 1024;
+        };
+        let Some(cap) = self
+            .cores
+            .iter()
+            .find(|c| c.identity.cpus.contains(&cpu_id))
+            .and_then(|c| c.effective_capacity.or(c.capacity))
+        else {
+            return 1024;
+        };
+        ((u64::from(cap) * 1024) / u64::from(max_cap)).clamp(1, 1024) as u16
+    }
+
+    /// True only when at least one core uses the `schedutil` cpufreq governor,
+    /// where `scx_bpf_cpuperf_set()` hints actually drive frequency selection.
+    pub fn uses_schedutil_governor(&self) -> bool {
+        self.cores
+            .iter()
+            .any(|c| c.governor.as_deref() == Some("schedutil"))
+    }
+
     pub fn summary(&self) -> String {
         let mut order = String::new();
         let mut previous = None;
@@ -1043,5 +1132,126 @@ mod tests {
         });
         assert!(layout.little_cores.is_empty());
         assert_eq!(layout.rank_words(), vec![0b0101, 0b1010]);
+    }
+
+    #[test]
+    fn bpf_rank_words_coarsen_equal_fmax_cppc_and_preserve_real_tiers() {
+        // 9800X3D-style: 4 uniform-Fmax cores with distinct CPPC prefcore scores collapse to 1 tier.
+        let uniform_ids: Vec<CoreIdentity> = (0..4)
+            .map(|c| CoreIdentity {
+                id: c,
+                package: 0,
+                llc: 0,
+                cpus: vec![c, c + 4],
+            })
+            .collect();
+        let uniform = read(uniform_ids, |cpu, key| match key {
+            "cpufreq/amd_pstate_prefcore_ranking" => Some(200 - (cpu % 4) as u32 * 5),
+            "cpufreq/cpuinfo_max_freq" => Some(5_269_000),
+            _ => None,
+        });
+        assert_eq!(uniform.rank_words().len(), 4);
+        assert_eq!(uniform.bpf_rank_words(), vec![0xff]);
+
+        // 14900K-style: TBMT3.0 P-cores (>3% Fmax split) and E-cores stay distinct.
+        let hybrid_ids = vec![
+            CoreIdentity {
+                id: 0,
+                package: 0,
+                llc: 0,
+                cpus: vec![0, 1],
+            },
+            CoreIdentity {
+                id: 1,
+                package: 0,
+                llc: 0,
+                cpus: vec![2, 3],
+            },
+            CoreIdentity {
+                id: 2,
+                package: 0,
+                llc: 0,
+                cpus: vec![4],
+            },
+        ];
+        let hybrid = CorePerformanceLayout::snapshot_with_classes(
+            hybrid_ids,
+            None,
+            None,
+            |dev| match dev {
+                "cpu_core" => Some("0-3".to_owned()),
+                "cpu_atom" => Some("4".to_owned()),
+                _ => None,
+            },
+            |cpu, key| match key {
+                "cpufreq/cpuinfo_max_freq" => Some(
+                    if cpu < 2 {
+                        "6000000"
+                    } else if cpu < 4 {
+                        "5700000"
+                    } else {
+                        "4400000"
+                    }
+                    .to_owned(),
+                ),
+                "acpi_cppc/highest_perf" => Some(
+                    if cpu < 2 {
+                        "226"
+                    } else if cpu < 4 {
+                        "196"
+                    } else {
+                        "120"
+                    }
+                    .to_owned(),
+                ),
+                _ => None,
+            },
+        );
+        assert_eq!(hybrid.bpf_rank_words(), vec![0b00011, 0b01100, 0b10000]);
+    }
+
+    #[test]
+    fn capacity_scale_and_schedutil_detection() {
+        let ids = vec![
+            CoreIdentity {
+                id: 0,
+                package: 0,
+                llc: 0,
+                cpus: vec![0, 1],
+            },
+            CoreIdentity {
+                id: 1,
+                package: 0,
+                llc: 0,
+                cpus: vec![2],
+            },
+        ];
+        let hybrid = CorePerformanceLayout::snapshot_with_classes(
+            ids,
+            None,
+            None,
+            |dev| match dev {
+                "cpu_core" => Some("0-1".to_owned()),
+                "cpu_atom" => Some("2".to_owned()),
+                _ => None,
+            },
+            |cpu, key| match key {
+                "cpu_capacity" => Some(if cpu < 2 { "1024" } else { "512" }.to_owned()),
+                "cpufreq/scaling_governor" => Some("schedutil".to_owned()),
+                _ => None,
+            },
+        );
+        assert_eq!(hybrid.cpu_capacity_scale(0), 1024);
+        assert_eq!(hybrid.cpu_capacity_scale(1), 1024);
+        assert_eq!(hybrid.cpu_capacity_scale(2), 512);
+        assert_eq!(hybrid.cpu_capacity_scale(99), 1024);
+        assert!(hybrid.uses_schedutil_governor());
+
+        let epp = CorePerformanceLayout::snapshot(cores(), None, None, |_, key| match key {
+            "cpufreq/scaling_governor" => Some("performance".to_owned()),
+            _ => None,
+        });
+        assert_eq!(epp.cpu_capacity_scale(0), 1024);
+        assert!(!epp.uses_schedutil_governor());
     }
 }

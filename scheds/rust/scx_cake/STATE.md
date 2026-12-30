@@ -11,6 +11,89 @@
 
 ---
 
+## 2026-12-30 · scx_cake 1.5.1 on nightly (gaming-tier homes, LLC-sharded idle, Core-7 zero-p80 spills)
+
+Landed on `RitzDaCat/scx_cake-nightly` after 1,700+ multi-load RitzGate, LORT, and Zen 5 PMU/census passes across `Quiet`, live `Discord`/desktop load, `nice +19`, `nice 0`, and `heavy16` (`16 x nice 0`) against `1.4.3`, `1.4.7`, `1.4.9`, `1.5.0`, `scx_cosmos 1.1.8`, and `scx_lavd 1.1.5`.
+
+- **✅ Gaming-tier fixed-home budget & 4 Hz accumulated logical-saturation census (`publish_home_tier_rodata`, `cake_home_census_tick`):** scopes `cake_home_cap` (`25%` of gaming-tier physical cores), `cake_home_limit` (`50%`), `cpu_tier_word[cpu]`, and `cake_home_sat_lim` (`4 * (tier_cpus - ceil(tier_cpus / 8))`) to the active gaming tier (`pref_llc & cap_word`, or one CCD on symmetric multi-CCD hosts, irregular-SMT and no-SMT safe). Keeps `20% / 10%` fixed-home hysteresis below `87.5%` logical tier saturation while engaging `heavy_only` (`25% / 15%`, `cake_home_evict_lower`) under full saturation and evicting compute hogs off both SMT threads of active fixed-home cores.
+- **✅ Per-LLC sharded idle words, C2/C3 shallow-first pickers, and `!(core_sat && idle)` warm-home retention:** eliminates cross-CCD idle-word bouncing, splits C1/C2/C3 cpuidle preference, refreshes single-LLC groove snapshots to cut `taci_notify` bounces ~2x vs `1.4.7`, and preserves warm idle `prev_cpu` under SMT core saturation.
+- **✅ Overload fairness, `262 us` execution slice floor, `750..375 us` hog taper, and priority/hog-aware preemption (`cake_keep_beats_wake`, `cake_enq_preempt_vs`):** bounds hog slices by LLC pool depth (`+1.5 ms` non-compounding horizon tag), caps hog-victim wake protect at `~47 us` (`SLICE_NS >> 6`), yields `keep_running` to higher-priority or interactive (`< 750 us`) wakees, and upgrades `PREEMPT_LAZY` to `CAKE_ENQ_PREEMPT` whenever preempting a lower-priority task or compute hog.
+- **✅ Core-7 hot-path register packing & IRQ tracepoint retirement:** retires per-IRQ tracepoints (`cake_irq_leave = 0 B`) in favor of periodic `bpf_timer` `kernel_cpustat` sampling, breaks `.bss` 4K-aliasing, and cuts Core-7 spills/fills from `195/370` (`p80 = 18/18` in `1.5.0`) down to **`34/64` (`p80 = 0/0`, `cake_select_cpu = 6/7`)**, lowering loaded BPF CPU cost `14-16%` below `1.4.7` and lifting `heavy16` to `293.7-296.9 Avg / 223.8-229.3 1% low / 203.6-208.0 0.1% low` (`+68-76 FPS` over `1.4.3`/`1.4.7`).
+
+---
+
+## 2026-12-29 · User report: DOOM: The Dark Ages tail drop (1.4.7 vs 1.5.0, single run)
+
+Unconfirmed single-run user report on DOOM: The Dark Ages (Uprising) from a **dual-CCD user** (`cake_multi_llc() == true`). Host exact CPU SKU, kernel version, background load, CPU vs GPU limit, and exact binary hashes were not provided (the chart header also listed Flow 5.3.19, cropped out of the screenshot). Treat as an investigation lead, not a confirmed regression.
+
+| Build | Avg FPS | 1% low FPS | 0.1% low FPS |
+|---|---:|---:|---:|
+| Cake 1.4.7 (`703bd728c`) | 193.36 | 162.89 | 131.03 |
+| Cake 1.5.0 (`46d1dce5f`) | 194.41 (+1.05) | 155.97 (-6.92, -4.2%) | 119.01 (-12.02, -9.2%) |
+
+Candidate mechanisms in `703bd728c..46d1dce5f` consistent with flat average FPS and lower 1%/0.1% lows on a heavily multi-threaded Vulkan engine (especially dual-CCD):
+
+- **Dual-CCD fixed-home concentration (`3c877ca01`, v1.4.9):** in `cake_home_sample()` (`src/bpf/cake.bpf.c:2136-2202`), `cores` and `heavy_cap = cores >> 2` scale with total physical cores across both CCDs while `cake_llc_pref_word` funnels fixed homes onto the single preferred X3D CCD (reserving 50% of the X3D CCD under `heavy_only` and up to 100% before `many` trips). Combined with 1.4.9's non-owner exclusion (`home_sib` in `cake_select_cpu()`, `cake_claim_warm()`, `cake_dispatch_search()`, `cake_own_idle_set()`), non-owner threads on CCD0 can spill to `pool[0]` and across the Infinity Fabric via `cake_offer_remote()`.
+- **Tier-1 fixed-home reservation and interlock skipping (`3c877ca01`, v1.4.9):** `cake_home_sample()` (`src/bpf/cake.bpf.c:2141-2152`) enters `cake_home_heavy_only` under worker crowding instead of disabling homes, keeping up to 25% of physical cores reserved (`cake_home_cores`, both SMT threads). Non-owners are steered off `cake_home_cores` in `cake_select_cpu()` and `cake_claim_warm()`, idle fixed-home CPUs decline pool work in `cake_dispatch_search()`, `cake_own_idle_set()` (`src/bpf/cake.bpf.c:3724-3729`) skips `cake_idle_interlock()` when any non-reserved shallow-idle peer exists in the LLC (without checking pending-task affinity), and fixed-home owners receive a 750 us grant floor and preemption shield (`cake_wake_preempt()`, `cake_select_cpu()`).
+- **SMT-saturated warm retention, wider sub-handoff, and 32.8 us slice floor (`3c877ca01`, v1.4.9):** `cake_select_cpu()` (`src/bpf/cake.bpf.c:2736-2755`) keeps `nice <= 0` tasks on a busy SMT sibling when `core_sat` (also overriding `cake_starved_turn()`), `cake_subhandoff_on()` (`src/bpf/cake.bpf.c:624-630`) widened from 1x to 4x/2x `cake_handoff_max_ns`, and `cake_exec_slice()` (`src/bpf/cake.bpf.c:2482-2485`, `src/bpf/intf.h:34`) raised the execution slice floor to 32,768 ns.
+- **250 ms pinned `bpf_timer` IRQ expiry (`46d1dce5f`, v1.5.0):** `cake_irq_timer_cb()` (`src/bpf/cake.bpf.c:1132-1183`) clears quiet IRQ sinks in 250 ms instead of 2 s (`CAKE_IRQ_TTL_NS`), allowing game threads or fixed homes to return to an intermittently bursty GPU/NVMe IRQ CPU between bursts.
+- **Split `qmask`/`smask` and dispatch fast-empty bypass (`3c877ca01`, v1.4.9):** `cake_ring_walk()` and `cake_dispatch()` (`src/bpf/cake.bpf.c:3310-3340`, `3770-3782`) gate steals via `smask`/`qgen`; verify with `probe=1` that no steal misses or pool waits correlate with tail frames.
+
+Smallest differentiating check: run a multi-block paired 3-way A/B (`1.4.7` `703bd728c` vs `1.4.9` `f7020da34` vs `1.5.0` `46d1dce5f`) with full provenance to check reproducibility and split `1.5.0`'s 250 ms IRQ timer expiry from `1.4.9`'s Tier-1 home / SMT / slice-floor changes; follow with `--toggle probe=1` counters (`seat_decline`, `hd_irq`, `rej_irq`, `wp_protect`, `seat_immune`) if reproducible.
+
+### Local single-CCD 3-way hardware check (RitzGate `L_Palace`, 15 bots, 9800X3D)
+
+Host: Ryzen 7 9800X3D (8C/16T, single-CCD, `cake_multi_llc() == false`), RTX 4090, Linux `7.4.0-1-cachyos`. Game: packaged Shipping `RitzGate` (`L_Palace?mode=TeamDeathmatch?bots=15?skill=2`, 1280x720 windowed, virtual `kwin_wayland`, `VK_PRESENT_MODE_IMMEDIATE_KHR`, MangoHud control socket `control=mangohud-%p`, ~71-73% GPU util). Run dir: `scx_cake_bench/runs/ritzgate_147_149_150_20261229/`.
+
+Binaries verified via `Build SHA256` at attach: `1.4.7` (`cost_e886c3d2e365`, `578b8c376085...`), `1.4.9` (`cost_f7020da346d2`, `012d8bd710fe...`), `1.5.0` (`cost_46d1dce5f8eb`, `2923f347755f...`).
+
+Pass 1 (`probe=0`, `bpf_stats=0`, `sched_schedstats=0`, 3x3 Latin square, 9/9 valid, 10 s settle + 20 s capture). Slots 1-3 ran quiet; slots 4-9 overlapped a concurrent `nice +19` Fabled Skies cook/pak job (`UnrealEditor-Cmd` / `UnrealPak`):
+
+| Slot | Arm | Ext CPU % (noise) | Avg FPS | 1% low p99 / tail-mean | 0.1% low p99.9 / tail-mean | p99 / p99.9 / max (ms) | GPU % |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | 1.4.7 | 4.6 (`low`) | 383.36 | 291.91 / 278.12 | 276.41 / 219.98 | 3.426 / 3.618 / 10.449 | 72.4 |
+| 2 | 1.4.9 | 4.4 (`low`) | 398.93 | 284.31 / 278.99 | 274.54 / 266.44 | 3.517 / 3.642 / 3.843 | 72.9 |
+| 3 | 1.5.0 | 6.1 (`warn`) | 369.02 | 288.38 / 283.69 | 280.86 / 271.95 | 3.468 / 3.561 / 3.985 | 71.8 |
+| 4 | 1.4.9 | 135.1 (`noisy`) | 394.01 | 277.38 / 256.34 | 232.59 / 210.86 | 3.605 / 4.299 / 5.960 | 71.8 |
+| 5 | 1.5.0 | 136.0 (`noisy`) | 390.85 | 283.59 / 244.25 | 199.87 / 175.68 | 3.526 / 5.003 / 6.721 | 71.8 |
+| 6 | 1.4.7 | 372.6 (`noisy`) | 402.83 | 259.28 / 234.81 | 215.94 / 201.01 | 3.857 / 4.631 / 6.102 | 71.7 |
+| 7 | 1.5.0 | 782.8 (`noisy`) | 391.58 | 252.99 / 236.11 | 223.88 / 209.31 | 3.953 / 4.467 / 5.625 | 71.7 |
+| 8 | 1.4.7 | 667.8 (`noisy`) | 379.32 | 256.68 / 233.49 | 211.41 / 195.54 | 3.896 / 4.730 / 5.779 | 71.2 |
+| 9 | 1.4.9 | 550.4 (`noisy`) | 381.50 | 256.06 / 236.12 | 218.12 / 197.46 | 3.905 / 4.585 / 6.183 | 71.2 |
+
+Pass 2 (`--toggle probe=1`, `bpf_stats=1`, `sched_schedstats=1`, 10 s settle + 15 s capture; note concurrent `UnrealPak` wound down across slots, so raw `wait`/FPS are not matched-load):
+
+| Metric | 1.4.7 (ext 182.0%) | 1.4.9 (ext 19.7%) | 1.5.0 (ext 4.9%) |
+|---|---:|---:|---:|
+| `cake_select_cpu` (ns/run) | 256.91 | 248.65 | 256.13 |
+| `cake_enqueue` (ns/run) | 379.00 | 438.78 | 520.27 |
+| `cake_dispatch` (ns/run) | 271.15 | 107.37 | 99.03 |
+| `cake_running` (ns/run) | 145.40 | 95.04 | 93.41 |
+| `cake_stopping` (ns/run) | 43.32 | 34.73 | 33.65 |
+| `cake_irq_leave` (ns/run) | 41.34 | 25.75 | 26.06 |
+| Total BPF (ms/s) | 202.042 | 106.218 | 99.378 |
+| `seat_decline` (% of select) | 0.07% | 0.10% | 0.16% |
+| `leak_dispatch` (% of select) | 0.07% | 0.12% | 0.18% |
+| `rej_irq` (% of select) | 0.49% | 0.80% | 0.74% |
+| `steal_moved` (% of select) | 41.50% | 2.79% | 3.01% |
+
+Takeaway: single-CCD quiet runs (s1-s3) did not reproduce the dual-CCD reporter's tail regression (`1.4.9` and `1.5.0` both beat `1.4.7` on 1% and 0.1% tail-mean and max frame time). Two leads remain open: (1) on the one matched `135%` cook pair (`s4` vs `s5`), `1.5.0` dropped 0.1% tail-mean from 210.86 to 175.68 FPS (-35.18 FPS, p99.9 4.299 -> 5.003 ms, `RenderThread` invol 73.6 -> 141.9/s) while `cake_enqueue` rose `379 -> 439 -> 520 ns/run` and `seat_decline` / `leak_dispatch` rose 2.3x even as load fell; (2) the dual-CCD path (`cake_llc_pref_word` concentration + `cake_offer_remote()`) is untested on this single-CCD host. Rerun quiet 3x3 Pass 1 once background packaging is idle, and gather a dual-CCD capture.
+
+Combined 66-slot clean pass (`results.json` 9 + `results_extra.json` 6 + `results_sweep50.json` 51, 22 slots/arm, 268,221 pooled frames, 780 1-second realtime bins, 10,000-resample bootstrap 95% CIs, `normalized_summary.json`):
+
+| Metric (pass- & load-adjusted OLS) | `1.4.7` | `1.4.9` | `1.5.0` | `Δ(1.4.9-1.4.7)` (`p`) | `Δ(1.5.0-1.4.7)` (`p`) |
+|---|---:|---:|---:|---:|---:|
+| Avg FPS residual (n=22/arm) | +1.51 | -1.56 | +0.05 | -3.06 (0.509) | -1.45 (0.752) |
+| 1% low tail-mean residual | **+5.33** | -3.90 | -1.42 | **-9.23 (0.015)** | -6.75 (0.096) |
+| 0.1% low tail-mean residual | **+9.75** | -10.75 | +0.99 | **-20.50 (0.005)** | -8.76 (0.177) |
+| `p99.9` frame residual (ms) | **-0.096** | +0.064 | +0.032 | **+0.161 (0.012)** | +0.128 (0.099) |
+| Quiet `>=4.5 / >=5.0 ms` per 10k fr | **0.30 / 0.15** | 1.78 / 1.19 | 0.78 / 0.31 | 5.9x / 8.0x | 2.6x / 2.1x |
+| Quiet avg / 1%tm / 0.1%tm (n=17-18) | 336.95 / **286.69** / **266.92** | 335.67 / 278.96 / 246.46 | **338.62** / 280.28 / 258.62 | - | - |
+
+Finding: with 22 slots/arm, the user-reported flat-avg / lower-tail signature **reproduces on single-CCD hardware and bisects to `1.4.9` (`3c877ca01`)**, not `1.5.0`'s pinned `bpf_timer` IRQ expiry (`46d1dce5f`), which partially recovered `0.1%` low (+11.7 FPS vs `1.4.9`, overlapping CIs). Primary suspects inside `1.4.9`: fixed-home reservation (`cake_dispatch_search` `seat_decline` 2.3x + `cake_own_idle_set` interlock skip + `home_sib` exclusion), `core_sat` SMT warm retention overriding `cake_starved_turn`, and `CAKE_EXEC_SLICE_FLOOR_NS` (32.8 us) / 4x sub-handoff; dual-CCD concentration via `cake_llc_pref_word` likely amplifies this further.
+
+---
+
 ## 2026-12-27 · scx_cake 1.5.0 on nightly (pinned one-shot `bpf_timer` IRQ expiry)
 
 Landed on `origin/RitzDaCat/scx_cake-nightly` while keeping upstream PR #4105
@@ -1506,6 +1589,7 @@ Appsim helldivers2-mission-fitted, 20 s, `cakebench cost`, busy 30–31 %, runs 
 | 21 | Owed | `preempt_count` layout upstream | cake's own mask is fixed; `scheds/include/bpf_experimental.h` still has hardirq in bits 16-19, so `bpf_in_hardirq()` and its siblings misread on v7.3.3: report it upstream. The fix has not run with `--kernel-signals` on a patched kernel. |
 | 22 | Owed | Release under saturation | a hold would save about 2.6 us per displaced task (7.19 to 4.61) but passes waiters: test a hold that re-orders when the CPU comes back, with the sleeper wake delay as the guard |
 | 23 | Owed | Price cache warmth | appsim needs a fixed-work mode; then rerun `exp/home-v1` and `exp/home-v2`, and a game |
+| 24 | ✅ Resolved (`1.5.1`) | User report: DOOM: The Dark Ages tail drop (1.4.7 vs 1.5.0, dual-CCD host) | Reproduced on single-CCD 9800X3D in 66-slot RitzGate sweep and root-caused to `1.4.9`'s whole-host fixed-home scaling across dual CCDs, `32.8 us` slice floor chops, and busy-home non-owner retention. Fixed in `1.5.1` via gaming-tier `cake_home_cap`/`cake_home_limit`/`cake_home_sat_lim`, LLC-sharded idle words, `262 us` execution slice floor, `750..375 us` hog taper, `cake_keep_beats_wake`, and Core-7 `34/64` (`p80 = 0/0`) spill reduction. |
 
 ---
 

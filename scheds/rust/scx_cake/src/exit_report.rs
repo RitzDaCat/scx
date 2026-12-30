@@ -245,6 +245,7 @@ const CENSUS: [(cake_stat, &str); cake_stat_CAKE_STAT_NR as usize] = [
     (cake_stat_CAKE_SITE_TACI_WARM, "taci_warm"),
     (cake_stat_CAKE_SITE_TACI_NOTIFY, "taci_notify"),
     (cake_stat_CAKE_SITE_TACI_PINNED, "taci_pinned"),
+    (cake_stat_CAKE_SITE_TACI_FIXED, "taci_fixed"),
     (cake_stat_CAKE_SITE_PICK_IDLE, "pick_idle"),
     (cake_stat_CAKE_SITE_KICK, "kick"),
     (cake_stat_CAKE_SITE_NRQ, "nrq"),
@@ -267,6 +268,7 @@ const CENSUS: [(cake_stat, &str); cake_stat_CAKE_STAT_NR as usize] = [
     (cake_stat_CAKE_SITE_TACIW_WARM, "taciw_warm"),
     (cake_stat_CAKE_SITE_TACIW_NOTIFY, "taciw_notify"),
     (cake_stat_CAKE_SITE_TACIW_PINNED, "taciw_pinned"),
+    (cake_stat_CAKE_SITE_TACIW_FIXED, "taciw_fixed"),
     (cake_stat_CAKE_SITE_T_NRQ, "t_nrq"),
     (cake_stat_CAKE_SITE_T_TACI, "t_taci"),
     (cake_stat_CAKE_SITE_T_PICK, "t_pick"),
@@ -427,7 +429,7 @@ fn census_violations(names: &[&str], tot: &[u64]) -> Vec<String> {
             .and_then(|i| tot.get(i).copied())
     };
     let sum = |parts: &[String]| -> Option<u64> { parts.iter().map(|n| get(n)).sum() };
-    let sites = ["home", "groove", "warm", "notify", "pinned"];
+    let sites = ["home", "groove", "warm", "notify", "pinned", "fixed"];
     let clocks = [
         "period",
         "ticksoon",
@@ -511,6 +513,7 @@ mod tests {
             ("taci_warm", 2247710),
             ("taci_notify", 54785),
             ("taci_pinned", 0),
+            ("taci_fixed", 0),
             ("kt", 9453561),
             ("kt_period", 3132465),
             ("kt_ticksoon", 53550),
@@ -524,6 +527,7 @@ mod tests {
             ("taciw_warm", 2206488),
             ("taciw_notify", 53754),
             ("taciw_pinned", 0),
+            ("taciw_fixed", 0),
             ("pinned_claim", 0),
         ];
         rows.iter().copied().unzip()

@@ -16,7 +16,7 @@
 
 struct cake_groove { u16 pool_tag; };
 struct task_struct {
-	struct { u64 slice; } scx;
+	struct { u64 slice; u64 dsq_vtime; } scx;
 	struct cake_groove storage;
 	u64 verdict_slice;
 	bool allocation_failure;
@@ -24,6 +24,7 @@ struct task_struct {
 struct cake_llc_slot { u64 counts; u64 mark; };
 static struct { struct cake_llc_slot pool[MAX_LLCS]; } cake;
 static u32 nr_llcs = 2;
+static bool cake_single_llc = false;
 static u64 pool_pending(u32 llc) { return cake.pool[llc].counts >> CAKE_POOL_PEND_SHIFT; }
 static u64 pool_unserved(u32 llc) { return cake.pool[llc].counts & CAKE_POOL_UNSERVED_MASK; }
 static u32 depth[MAX_LLCS], kicks[MAX_LLCS];
@@ -186,6 +187,43 @@ static void test_packed_lane_safety(void)
 	assert(!pool_pending(0) && !pool_unserved(0) && cake.pool[0].mark == 0);
 }
 
+static void test_horizon_unbias(void)
+{
+	struct task_struct hog = {}, fallback = { .allocation_failure = true };
+	const u64 base_vt = 10 * SLICE_NS;
+
+	/* Pool insert preserves CAKE_HORIZON_TAG (bit 5) alongside pool tag (bits 0..4). */
+	cake_pool_insert(&hog, 0, SLICE_NS | CAKE_HORIZON_TAG, base_vt + CAKE_HOG_HORIZON_NS, 0);
+	land(&hog, 0);
+	hog.scx.dsq_vtime = base_vt + CAKE_HOG_HORIZON_NS;
+	assert((hog.scx.slice & CAKE_HORIZON_TAG) == CAKE_HORIZON_TAG);
+	assert((hog.scx.slice & CAKE_POOL_TAG_MASK) == 1);
+
+	/* cake_pool_seen retires bits 0..4 only; cake_horizon_unbias removes bias once. */
+	assert(cake_pool_serve(cake_pool_dsq(0), 0, 0, depth[0]));
+	cake_pool_seen(&hog);
+	assert((hog.scx.slice & CAKE_POOL_TAG_MASK) == 0);
+	assert((hog.scx.slice & CAKE_HORIZON_TAG) == CAKE_HORIZON_TAG);
+	cake_horizon_unbias(&hog);
+	assert((hog.scx.slice & CAKE_SLICE_TAG_MASK) == 0 && hog.scx.dsq_vtime == base_vt);
+	cake_horizon_unbias(&hog);
+	assert(hog.scx.dsq_vtime == base_vt);
+
+	/* cake_quiescent unbiases on both sleep and non-sleep dequeues without compounding. */
+	hog.scx.slice = SLICE_NS | CAKE_HORIZON_TAG;
+	hog.scx.dsq_vtime = base_vt + CAKE_HOG_HORIZON_NS;
+	cake_quiescent(&hog, SCX_DEQ_SLEEP);
+	assert((hog.scx.slice & CAKE_HORIZON_TAG) == 0 && hog.scx.dsq_vtime == base_vt);
+	cake_quiescent(&hog, 0);
+	assert(hog.scx.dsq_vtime == base_vt);
+
+	/* !gr fallback clears both pool and horizon tags so running will not subtract bias. */
+	cake_pool_insert(&fallback, 0, SLICE_NS | CAKE_HORIZON_TAG,
+			 base_vt + CAKE_HOG_HORIZON_NS, 7);
+	assert(fallback.verdict_slice == SLICE_NS && fallback_flags == 7);
+	assert(!pool_pending(0) && !pool_unserved(0));
+}
+
 int main(void)
 {
 	struct task_struct canceled = {}, overwritten = {}, real = {}, unpooled = {};
@@ -238,5 +276,6 @@ int main(void)
 	assert(!pool_pending(0) && !pool_unserved(0));
 	test_repool();
 	test_packed_lane_safety();
-	puts("Pool cancel, deferred insert, tag residue, lane safety and fallback passed.");
+	test_horizon_unbias();
+	puts("Pool cancel, deferred insert, tag residue, lane safety, horizon unbias and fallback passed.");
 }

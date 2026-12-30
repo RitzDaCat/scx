@@ -124,10 +124,10 @@ struct Opts {
     #[clap(long = "toggle", value_name = "NAME=0|1")]
     toggle: Vec<String>,
 
-    /// Test only: override the calibrated handoff horizon (32 to 750000 ns). It moves
+    /// Test only: override the calibrated handoff horizon (64 to 750000 ns). It moves
     /// serial handoff, sub-handoff, and the derived deep-idle cutoff.
     #[clap(long = "handoff-ns", value_name = "NS", value_parser = clap::value_parser!(u64).range(
-        u64::from(bpf_intf::consts_CAKE_POOL_TAG_MASK + 1)..=u64::from(bpf_intf::consts_CAKE_GRANT_CAP_NS / 2)
+        u64::from(bpf_intf::consts_CAKE_SLICE_TAG_MASK + 1)..=u64::from(bpf_intf::consts_CAKE_GRANT_CAP_NS / 2)
     ))]
     handoff_ns: Option<u64>,
 }
@@ -248,16 +248,6 @@ impl NativeBitops {
     }
 }
 
-/// Retain complete pairs only, ordered for entry-first teardown.
-fn attach_irq_pair<L>(
-    leave: impl FnOnce() -> Result<L>,
-    enter: impl FnOnce() -> Result<L>,
-) -> Result<[L; 2]> {
-    let leave = leave().context("exit hook failed")?;
-    let enter = enter().context("entry hook failed")?;
-    Ok([enter, leave])
-}
-
 /// Create the --signal-report file before anything is loaded.
 fn open_signal_report(opts: &Opts) -> Result<Option<std::fs::File>> {
     anyhow::ensure!(
@@ -369,17 +359,8 @@ fn open_skel<'a>(
         )
     };
     anyhow::ensure!(ret == 0, "Failed to disable cake_ops auto-attach: {ret}");
-    // The handler-edge hooks attach by hand, exit first (below); the skeleton's
-    // auto-attach ran them in section order and a second time.
-    for prog in [
-        &mut skel.progs.cake_irq_enter,
-        &mut skel.progs.cake_irq_leave,
-        &mut skel.progs.cake_softirq_enter,
-        &mut skel.progs.cake_softirq_leave,
-        &mut skel.progs.cake_cpu_idle,
-    ] {
-        prog.set_autoattach(false);
-    }
+    // Attach cpu_idle explicitly only when deep cpuidle states exist on the host.
+    skel.progs.cake_cpu_idle.set_autoattach(false);
     Ok(skel)
 }
 
@@ -460,7 +441,8 @@ const HANDOFF_MIN_NS: u64 = 1_024;
 const HANDOFF_MAX_NS: u64 = 12_000;
 const SLICE_FLOOR_MIN_NS: u64 = 512;
 const SLICE_FLOOR_MAX_NS: u64 = 4_096;
-const DEEP_IDLE_MIN_NS: u64 = 4_000;
+const C2_IDLE_MIN_NS: u64 = 4_000;
+const DEEP_IDLE_MIN_NS: u64 = 64_000;
 const SEAT_BURST_FLOOR_NS: u64 = bpf_intf::consts_SEAT_BURST_MIN_NS as u64;
 const SEAT_BURST_CEIL_NS: u64 = 256_000;
 
@@ -486,7 +468,7 @@ fn derive_handoff_timings(
         HANDOFF_DEFAULT_NS
     };
 
-    let tag_align = bpf_intf::consts_CAKE_POOL_TAG_MASK as u64 + 1;
+    let tag_align = bpf_intf::consts_CAKE_SLICE_TAG_MASK as u64 + 1;
     let raw_floor = same
         .map_or(handoff_max_ns, |s| s.median)
         .clamp(SLICE_FLOOR_MIN_NS, SLICE_FLOOR_MAX_NS);
@@ -677,37 +659,16 @@ fn compute_deep_idle_mask(idle_states: &[u64], deep_idle_ns: u64) -> u32 {
         })
 }
 
-/// Attach the handler-edge and cpu_idle tracepoints; the links live as long as the scheduler.
+/// Attach the cpu_idle tracepoint when needed; the links live as long as the scheduler.
 fn attach_hooks(skel: &BpfSkel<'_>, attach_cpu_idle: bool) -> Vec<libbpf_rs::Link> {
-    // Handler-edge tracepoints feed the in-handler depth. The exit hook of each
-    // pair attaches FIRST (an entry counted before its exit hook exists leaves
-    // that CPU mid-handler for the run); a pair whose exit fails skips its entry.
-    let mut irq_links = Vec::with_capacity(4);
-    for (name, leave, enter) in [
-        (
-            "irq",
-            &skel.progs.cake_irq_leave,
-            &skel.progs.cake_irq_enter,
-        ),
-        (
-            "softirq",
-            &skel.progs.cake_softirq_leave,
-            &skel.progs.cake_softirq_enter,
-        ),
-    ] {
-        match attach_irq_pair(|| Ok(leave.attach()?), || Ok(enter.attach()?)) {
-            Ok(links) => irq_links.extend(links),
-            Err(e) => warn!("   irq     {name} {e:#}; IRQ steering disabled for this source"),
-        }
-    }
-
+    let mut links = Vec::with_capacity(usize::from(attach_cpu_idle));
     if attach_cpu_idle {
         match skel.progs.cake_cpu_idle.attach() {
-            Ok(link) => irq_links.push(link),
+            Ok(link) => links.push(link),
             Err(e) => warn!("   idle    cpu_idle tracepoint {e:#}; idle depth unknown"),
         }
     }
-    irq_links
+    links
 }
 
 /// The lines printed once the scheduler is attached.
@@ -817,6 +778,7 @@ impl<'a> Scheduler<'a> {
             x3d_mode.as_deref(),
         );
         rodata.cake_llc_pref_word = pref_die.word;
+        publish_home_tier_rodata(rodata);
         log_startup_detail(
             opts,
             &topo,
@@ -827,24 +789,26 @@ impl<'a> Scheduler<'a> {
             probe_on,
         );
         tune_handoff_and_tick(rodata, &host, opts.handoff_ns, opts.verbose);
-        // The deep-idle word is read only by the one-word pickers: a wider host or
-        // one without a state slower than deep_idle_ns leaves cpu_idle unloaded.
+        // The deep-idle words are read only by the one-word pickers: a wider host or
+        // one without a state slower than C2/deep_idle_ns leaves cpu_idle unloaded.
         let deep_idle_mask = if one_word {
             compute_deep_idle_mask(&host.idle_states, rodata.cake_deep_idle_ns)
         } else {
             0
         };
+        let c2_raw = if one_word {
+            compute_deep_idle_mask(&host.idle_states, C2_IDLE_MIN_NS)
+        } else {
+            0
+        };
+        let c2_idle_mask = if c2_raw != deep_idle_mask { c2_raw } else { 0 };
         rodata.cake_deep_idle_mask = deep_idle_mask;
-        let irq_timer_entries = rodata.nr_cpu_span.max(1);
-
-        skel.maps
-            .cake_irq_timers
-            .set_max_entries(irq_timer_entries)
-            .context("failed to size cake_irq_timers map")?;
+        rodata.cake_c2_idle_mask = c2_idle_mask;
         configure_acquire_census(&mut skel, probe_on);
         skel.struct_ops.cake_ops_mut().flags =
             cake_ops_flags(one_word, if signals.enabled { signals.flag } else { 0 });
-        if deep_idle_mask == 0 {
+        let attach_cpu_idle = deep_idle_mask != 0 || c2_idle_mask != 0;
+        if !attach_cpu_idle {
             skel.progs.cake_cpu_idle.set_autoload(false);
         }
 
@@ -860,7 +824,7 @@ impl<'a> Scheduler<'a> {
             return Ok(None);
         }
 
-        let irq_links = attach_hooks(&skel, deep_idle_mask != 0);
+        let irq_links = attach_hooks(&skel, attach_cpu_idle);
 
         // Begin scheduling only after handler accounting is installed.
         let struct_ops = Some(scx_ops_attach!(skel, cake_ops)?);
@@ -890,14 +854,8 @@ impl<'a> Scheduler<'a> {
     }
 
     fn run(&mut self, shutdown: Arc<AtomicBool>) -> Result<UserExitInfo> {
-        let mut polls: u32 = 0;
         while !shutdown.load(Ordering::Relaxed) && !self.exited() {
             std::thread::sleep(Duration::from_secs(1));
-            polls += 1;
-
-            if self.verbose && (polls == 2 || polls == 6) {
-                self.log_stuck_irq_depth(polls);
-            }
         }
 
         // Detach first: ops.exit copies the event and pool counters, and no record is mid-write.
@@ -914,35 +872,6 @@ impl<'a> Scheduler<'a> {
         }
         info!("Stopped");
         uei_report!(&self.skel, uei)
-    }
-
-    /// Self-check: a CPU mid-handler across two reads 50 ms apart is an entry
-    /// counted before its exit hook existed. The healthy answer is zero.
-    fn log_stuck_irq_depth(&self, polls: u32) {
-        let depths = |bss: &bpf_skel::types::bss| -> Vec<u32> {
-            bss.cake_irq_live
-                .iter()
-                .take(*NR_CPU_IDS)
-                .map(|s| s.depth)
-                .collect()
-        };
-        let first = self.skel.maps.bss_data.as_ref().map(|b| depths(b));
-        std::thread::sleep(Duration::from_millis(50));
-        let second = self.skel.maps.bss_data.as_ref().map(|b| depths(b));
-        if let (Some(a), Some(b)) = (first, second) {
-            let stuck: Vec<String> = a
-                .iter()
-                .zip(&b)
-                .enumerate()
-                .filter(|(_, (x, y))| **x != 0 && **y != 0)
-                .map(|(cpu, (x, y))| format!("cpu{cpu}:{x}/{y}"))
-                .collect();
-            info!(
-                "   irq     in-handler depth stuck on {} CPU(s) at {polls} s {}",
-                stuck.len(),
-                stuck.join(" ")
-            );
-        }
     }
 }
 
@@ -1546,9 +1475,12 @@ struct CpuShape {
     /// Unique core key; SMT siblings share it.
     core: usize,
     llc: usize,
+    node: usize,
     cache_size: usize,
     /// Not a little core of a hybrid CPU.
     big: bool,
+    /// Relative compute capacity (1..=1024) for hybrid vtime normalization.
+    cap_scale: u16,
 }
 
 /// The host as plain data, so a test can describe a machine it does not run on.
@@ -1565,8 +1497,12 @@ struct HostShape {
     idle_states: Vec<u64>,
     /// coarse_tick_ns().
     tick_ns: u64,
-    /// The platform core ranking, best tier first, as CPU words.
+    /// The platform core ranking, best tier first, as CPU words (used for preferred_die/topology).
     rank_words: Vec<u64>,
+    /// Coarsened BPF idle-ranking tiers (merges equal class/capacity within 3% Fmax).
+    bpf_rank_words: Vec<u64>,
+    /// True only when cpufreq runs the `schedutil` governor.
+    cpuperf_active: bool,
 }
 
 impl HostShape {
@@ -1589,8 +1525,10 @@ impl HostShape {
                     id: cpu.id,
                     core: cpu.core_id,
                     llc: cpu.llc_id,
+                    node: cpu.node_id,
                     cache_size: cpu.cache_size,
                     big: perf.big_cpu(cpu),
+                    cap_scale: perf.cpu_capacity_scale(cpu.id),
                 })
                 .collect(),
             nr_cpu_ids: *NR_CPU_IDS,
@@ -1599,6 +1537,8 @@ impl HostShape {
             idle_states,
             tick_ns: coarse_tick_ns(),
             rank_words: perf.rank_words(),
+            bpf_rank_words: perf.bpf_rank_words(),
+            cpuperf_active: perf.uses_schedutil_governor(),
         }
     }
 
@@ -1648,12 +1588,30 @@ impl HostShape {
         } else {
             bpf_intf::consts_TICK_MAX_NS as u64
         };
-        ro.cake_vcap_unit_ns = bpf_intf::consts_SLICE_NS as u64 + tick;
-        ro.cake_deep_idle_mask = if one_word {
+        let vcap_unit_ns = bpf_intf::consts_SLICE_NS as u64 + tick;
+        let cap_max = bpf_intf::consts_CAKE_VTIME_CAP_MAX_NS as u64;
+        let cap_min = bpf_intf::consts_FRONTIER_GRAIN_NS as u64;
+        let recip_shift = bpf_intf::consts_RECIP_SHIFT;
+        for entry in &mut ro.cake_weight_tbl {
+            entry.cap = ((vcap_unit_ns * entry.recip) >> recip_shift).clamp(cap_min, cap_max);
+        }
+        ro.cake_watchdog_half_jiffies = (1_000_000_000u64 + self.tick_ns / 2)
+            .checked_div(self.tick_ns)
+            .map_or(0, |hz| {
+                (hz * bpf_intf::consts_WATCHDOG_TIMEOUT_MS as u64).div_ceil(2000)
+            });
+        let deep_mask = if one_word {
             compute_deep_idle_mask(&self.idle_states, ro.cake_deep_idle_ns)
         } else {
             0
         };
+        let c2_raw = if one_word {
+            compute_deep_idle_mask(&self.idle_states, C2_IDLE_MIN_NS)
+        } else {
+            0
+        };
+        ro.cake_deep_idle_mask = deep_mask;
+        ro.cake_c2_idle_mask = if c2_raw != deep_mask { c2_raw } else { 0 };
         if !one_word {
             warn!(
                 "   span    {} CPU ids exceed one census word: claim walk, seats, deep-idle avoidance and die-local pools off, kernel idle pick only",
@@ -1671,6 +1629,8 @@ impl HostShape {
         let one_word = self.one_word();
         // Capacity asymmetry inside one cache domain is the hybrid signature;
         // across dies it is binning or cache, which the die model handles.
+        ro.cpu_cap_scale.fill(1024);
+        ro.cake_cpuperf_active = u8::from(self.cpuperf_active);
         if one_word && self.nr_llcs() == 1 && self.cpus.iter().any(|cpu| !cpu.big) {
             ro.cake_cap_tiers = 1;
             ro.cake_cap_word = self
@@ -1678,15 +1638,20 @@ impl HostShape {
                 .iter()
                 .filter(|cpu| cpu.big)
                 .fold(0u64, |w, cpu| w | (1u64 << cpu.id));
+            for cpu in &self.cpus {
+                if cpu.id < ro.cpu_cap_scale.len() {
+                    ro.cpu_cap_scale[cpu.id] = cpu.cap_scale.clamp(1, 1024);
+                }
+            }
             info!(
                 "Hybrid CPU   {} high-capacity logical CPUs preferred",
                 ro.cake_cap_word.count_ones()
             );
         }
-        if one_word && self.rank_words.len() > 1 {
-            ro.cake_rank_tiers = self.rank_words.len() as u32;
-            ro.cpu_perf_known = self.rank_words.iter().fold(0, |all, word| all | word);
-            for (slot, word) in ranks.cpu_perf_tier.iter_mut().zip(&self.rank_words) {
+        if one_word && self.bpf_rank_words.len() > 1 {
+            ro.cake_rank_tiers = self.bpf_rank_words.len() as u32;
+            ro.cpu_perf_known = self.bpf_rank_words.iter().fold(0, |all, word| all | word);
+            for (slot, word) in ranks.cpu_perf_tier.iter_mut().zip(&self.bpf_rank_words) {
                 *slot = *word;
             }
         }
@@ -1740,14 +1705,26 @@ impl HostShape {
         ro.cpu_llc_id.fill(0);
         ro.cpu_llc_domain.fill(u16::MAX);
         ro.cpu_llc_word.fill(u64::MAX);
-        for (cpu, llc) in &placed {
-            if *cpu < ro.cpu_llc_id.len() {
-                ro.cpu_llc_id[*cpu] = layout.dense[llc];
-                ro.cpu_llc_domain[*cpu] = layout.domain[llc];
-                ro.cpu_llc_word[*cpu] = layout.word[llc];
+        ro.cpu_numa_node.fill(-1);
+        ro.llc_numa_node.fill(-1);
+        for cpu in &self.cpus {
+            if cpu.id < ro.cpu_llc_id.len() {
+                ro.cpu_llc_id[cpu.id] = layout.dense[&cpu.llc];
+                ro.cpu_llc_domain[cpu.id] = layout.domain[&cpu.llc];
+                ro.cpu_llc_word[cpu.id] = layout.word[&cpu.llc];
+                ro.cpu_numa_node[cpu.id] = i32::try_from(cpu.node).unwrap_or(-1);
+            }
+            if layout.collapsed.is_none()
+                && let Some(&dense) = layout.dense.get(&cpu.llc)
+            {
+                let slot = usize::from(dense);
+                if slot < ro.llc_numa_node.len() && ro.llc_numa_node[slot] < 0 {
+                    ro.llc_numa_node[slot] = i32::try_from(cpu.node).unwrap_or(-1);
+                }
             }
         }
         ro.nr_llcs = layout.nr_llcs;
+        ro.cake_single_llc = layout.nr_llcs <= 1;
 
         // Online CPUs per LLC and per host, tripled for the serial gate's
         // three-quarters test; claim tries scale with the widest die.
@@ -1769,6 +1746,35 @@ impl HostShape {
         }
         ro.cake_claim_tries = (die_max / 4).max(bpf_intf::consts_CLAIM_TRIES_MIN);
         ro.cake_probe_depth = (die_max / 5).clamp(2, 6);
+
+        ro.cake_llc_rot.fill(0);
+        ro.cake_cap_e_rot = 0;
+        if one_word {
+            let uniform_smt =
+                ro.cake_smt_shift > 0 && ro.cake_smt_shift < bpf_intf::consts_CPU_WORD_BITS;
+            let mut all_word = 0u64;
+            for (&llc, &dense) in &layout.dense {
+                let l = dense as usize;
+                let w = layout.word[&llc];
+                all_word |= w;
+                if l >= ro.cake_llc_rot.len() {
+                    continue;
+                }
+                let target = if ro.cake_cap_tiers != 0 && (w & ro.cake_cap_word) != 0 {
+                    w & ro.cake_cap_word
+                } else if uniform_smt && (w & ro.cake_smt_left) != 0 {
+                    w & ro.cake_smt_left
+                } else {
+                    w
+                };
+                let (base, mask) = rot_base_mask(target);
+                ro.cake_llc_rot[l] = (u16::from(mask) << 8) | u16::from(base);
+            }
+            if ro.cake_cap_tiers != 0 {
+                let (eb, em) = rot_base_mask(all_word & !ro.cake_cap_word);
+                ro.cake_cap_e_rot = (u16::from(em) << 8) | u16::from(eb);
+            }
+        }
     }
 
     /// Steal order per CPU: same die, then dies with the same cache size, then the rest.
@@ -1879,11 +1885,132 @@ impl LlcLayout {
     }
 }
 
+fn secondary_threads_from_mates(smt_right: u64, mates: &[u64; 64]) -> u64 {
+    if smt_right != 0 {
+        return smt_right;
+    }
+    let mut sec = 0u64;
+    for (cpu, &m) in mates.iter().enumerate() {
+        if cpu > 0 && (m & ((1u64 << cpu) - 1)) != 0 {
+            sec |= 1u64 << cpu;
+        }
+    }
+    sec
+}
+
+fn compute_home_tier_word(
+    online_word: u64,
+    llc_pref_word: u64,
+    cap_tiers: u8,
+    cap_word: u64,
+) -> u64 {
+    if llc_pref_word != 0 {
+        if cap_tiers != 0 && (llc_pref_word & cap_word) != 0 {
+            llc_pref_word & cap_word
+        } else {
+            llc_pref_word
+        }
+    } else if cap_tiers != 0 && cap_word != 0 {
+        cap_word
+    } else {
+        online_word
+    }
+}
+
+fn compute_home_sat_lim(tier_cpus: u32) -> u32 {
+    let sat_cpus = if tier_cpus > 2 {
+        tier_cpus - tier_cpus.div_ceil(8)
+    } else {
+        tier_cpus.max(1)
+    };
+    bpf_intf::consts_HOME_CENSUS_WINDOWS * sat_cpus
+}
+
+fn compute_home_budget(
+    online_word: u64,
+    smt_right: u64,
+    llc_pref_word: u64,
+    cap_tiers: u8,
+    cap_word: u64,
+    nr_online_cores: u32,
+) -> (u32, u32) {
+    let tier_word = compute_home_tier_word(online_word, llc_pref_word, cap_tiers, cap_word);
+    let tier_cores = (tier_word & !smt_right).count_ones();
+    let home_cores = if tier_cores > 0 {
+        tier_cores
+    } else {
+        nr_online_cores.max(1)
+    };
+    let cap = if home_cores >= 4 { home_cores >> 2 } else { 1 };
+    let limit = if home_cores > 1 { home_cores >> 1 } else { 1 };
+    (cap, limit)
+}
+
+fn rot_base_mask(word: u64) -> (u8, u8) {
+    if word == 0 {
+        return (0, 0);
+    }
+    let base = word.trailing_zeros();
+    let span = 64 - word.leading_zeros() - base;
+    let mask = span.next_power_of_two().saturating_sub(1).min(63);
+    (base as u8, mask as u8)
+}
+
+fn publish_home_tier_rodata(ro: &mut bpf_skel::types::rodata) {
+    let sec_word = secondary_threads_from_mates(ro.cake_smt_right, &ro.cake_core_mates);
+    let mut eff_pref = ro.cake_llc_pref_word;
+    if eff_pref == 0 && ro.cake_cap_tiers == 0 && ro.nr_llcs > 1 && ro.cake_online_word != 0 {
+        let first = ro.cake_online_word.trailing_zeros() as usize;
+        if first < ro.cpu_llc_word.len() {
+            let die_w = ro.cpu_llc_word[first] & ro.cake_online_word;
+            if die_w != 0 && die_w != ro.cake_online_word {
+                eff_pref = die_w;
+            }
+        }
+    }
+    let tier_word = compute_home_tier_word(
+        ro.cake_online_word,
+        eff_pref,
+        ro.cake_cap_tiers,
+        ro.cake_cap_word,
+    );
+    let (cap, limit) = compute_home_budget(
+        ro.cake_online_word,
+        sec_word,
+        eff_pref,
+        ro.cake_cap_tiers,
+        ro.cake_cap_word,
+        ro.nr_online_cores,
+    );
+    let raw_cpus = tier_word.count_ones();
+    let tier_cpus = if raw_cpus > 0 {
+        raw_cpus
+    } else {
+        (ro.nr_cpu_online3 / 3).max(ro.nr_online_cores).max(1)
+    };
+    ro.cake_home_cap = cap;
+    ro.cake_home_limit = limit;
+    ro.cake_home_tier_word = tier_word;
+    ro.cake_home_sat_lim = compute_home_sat_lim(tier_cpus);
+    for cpu in 0..ro.cpu_tier_word.len() {
+        let llc_w = ro.cpu_llc_word[cpu];
+        ro.cpu_tier_word[cpu] = if ro.cake_cap_tiers != 0 {
+            if (ro.cake_cap_word & (1u64 << cpu)) != 0 {
+                llc_w & ro.cake_cap_word
+            } else {
+                llc_w & !ro.cake_cap_word
+            }
+        } else {
+            llc_w
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn handoff_floor_preserves_tagged_and_compute_slice_bounds() {
-        let min = u64::from(super::bpf_intf::consts_CAKE_POOL_TAG_MASK + 1);
+        let min = u64::from(super::bpf_intf::consts_CAKE_SLICE_TAG_MASK + 1);
         let max = u64::from(super::bpf_intf::consts_CAKE_GRANT_CAP_NS / 2);
         for value in [0, min - 1, min, 1464, max, max + 1, u64::MAX] {
             let value_arg = value.to_string();
@@ -2155,7 +2282,7 @@ mod tests {
         assert!(skel.progs.cake_cpu_release.autoload());
     }
 
-    use super::{LlcLayout, attach_irq_pair, last_cpu_id};
+    use super::{LlcLayout, last_cpu_id};
 
     // Synthetic CPU layouts, as each core's thread ids.
     fn pairs_at(cores: usize, stride: usize) -> Vec<Vec<usize>> {
@@ -2334,8 +2461,10 @@ mod tests {
                     id,
                     core,
                     llc,
+                    node: 0,
                     cache_size: 0,
                     big,
+                    cap_scale: if big { 1024 } else { 512 },
                 })
             })
             .collect();
@@ -2353,7 +2482,9 @@ mod tests {
             span: shape.possible.unwrap_or(nr_cpu_ids),
             idle_states: shape.idle_states.to_vec(),
             tick_ns: super::coarse_tick_ns(),
+            bpf_rank_words: rank_words.clone(),
             rank_words,
+            cpuperf_active: false,
         }
     }
 
@@ -2370,6 +2501,7 @@ mod tests {
         if ro.cake_one_word != 0 && ro.nr_llcs > 1 {
             ro.cake_llc_pref_word = ro.cpu_llc_word[shape.cores[0][0]];
         }
+        super::publish_home_tier_rodata(ro);
         ro.cake_wake_hop_ns = ro.cake_tick_ns / 8;
         Ok(())
     }
@@ -2519,13 +2651,10 @@ mod tests {
                 skel.maps.data_cake_ranks_data.as_mut().unwrap(),
                 shape,
             )?;
-            let irq_timer_entries = skel.maps.rodata_data.as_ref().unwrap().nr_cpu_span.max(1);
-            skel.maps
-                .cake_irq_timers
-                .set_max_entries(irq_timer_entries)?;
             super::configure_acquire_census(&mut skel, false);
             skel.struct_ops.cake_ops_mut().flags = super::cake_ops_flags(one_word, 0);
-            if skel.maps.rodata_data.as_ref().unwrap().cake_deep_idle_mask == 0 {
+            let ro = skel.maps.rodata_data.as_ref().unwrap();
+            if ro.cake_deep_idle_mask == 0 && ro.cake_c2_idle_mask == 0 {
                 skel.progs.cake_cpu_idle.set_autoload(false);
             }
             let mut logs = Vec::new();
@@ -2588,41 +2717,6 @@ mod tests {
         }
         anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
         Ok(())
-    }
-
-    use std::{cell::RefCell, rc::Rc};
-
-    #[test]
-    fn irq_pair_orders_attach_teardown_and_cleans_partial_failures() {
-        struct Link(&'static str, Rc<RefCell<Vec<&'static str>>>);
-        impl Drop for Link {
-            fn drop(&mut self) {
-                self.1.borrow_mut().push(self.0);
-            }
-        }
-        for fail in [None, Some("leave"), Some("enter")] {
-            let events = Rc::new(RefCell::new(Vec::new()));
-            let pair = attach_irq_pair(
-                || {
-                    events.borrow_mut().push("attach leave");
-                    anyhow::ensure!(fail != Some("leave"), "injected");
-                    Ok(Link("drop leave", events.clone()))
-                },
-                || {
-                    events.borrow_mut().push("attach enter");
-                    anyhow::ensure!(fail != Some("enter"), "injected");
-                    Ok(Link("drop enter", events.clone()))
-                },
-            );
-            assert_eq!(pair.is_ok(), fail.is_none());
-            drop(pair);
-            let expected = match fail {
-                None => vec!["attach leave", "attach enter", "drop enter", "drop leave"],
-                Some("leave") => vec!["attach leave"],
-                _ => vec!["attach leave", "attach enter", "drop leave"],
-            };
-            assert_eq!(*events.borrow(), expected);
-        }
     }
 
     #[test]
@@ -2725,7 +2819,7 @@ mod tests {
         );
         assert_eq!(fast.handoff_max_ns, 2_114);
         assert_eq!(fast.slice_floor_ns, 512);
-        assert_eq!(fast.deep_idle_ns, 4_228);
+        assert_eq!(fast.deep_idle_ns, 64_000);
         assert_eq!(fast.seat_burst_ns, 64_000);
 
         let mid = super::derive_handoff_timings(
@@ -2740,8 +2834,8 @@ mod tests {
             None,
         );
         assert_eq!(mid.handoff_max_ns, 5_000);
-        assert_eq!(mid.slice_floor_ns, 1_024); // 1000 aligned up to 32
-        assert_eq!(mid.deep_idle_ns, 10_000);
+        assert_eq!(mid.slice_floor_ns, 1_024); // 1000 aligned up to 64
+        assert_eq!(mid.deep_idle_ns, 64_000);
         assert_eq!(mid.seat_burst_ns, 150_000);
 
         let slow = super::derive_handoff_timings(
@@ -2757,21 +2851,24 @@ mod tests {
         );
         assert_eq!(slow.handoff_max_ns, 12_000);
         assert_eq!(slow.slice_floor_ns, 2_816);
-        assert_eq!(slow.deep_idle_ns, 24_000);
+        assert_eq!(slow.deep_idle_ns, 64_000);
         assert_eq!(slow.seat_burst_ns, 256_000);
 
         // Policy override sets handoff_max_ns without breaking slice floor alignment.
         let overridden = super::derive_handoff_timings(None, None, Some(2_500));
         assert_eq!(overridden.handoff_max_ns, 2_500);
-        assert_eq!(overridden.slice_floor_ns % 32, 0);
-        assert_eq!(overridden.deep_idle_ns, 5_000);
+        assert_eq!(overridden.slice_floor_ns % 64, 0);
+        assert_eq!(overridden.deep_idle_ns, 64_000);
         assert_eq!(overridden.seat_burst_ns, 125_000);
+
+        let deep_scaled = super::derive_handoff_timings(None, None, Some(40_000));
+        assert_eq!(deep_scaled.deep_idle_ns, 80_000);
 
         // Total probe failure falls back safely to defaults.
         let fallback = super::derive_handoff_timings(None, None, None);
         assert_eq!(fallback.handoff_max_ns, super::HANDOFF_DEFAULT_NS);
         assert_eq!(fallback.slice_floor_ns, 1_472);
-        assert_eq!(fallback.deep_idle_ns, 4_000);
+        assert_eq!(fallback.deep_idle_ns, 64_000);
         assert_eq!(fallback.seat_burst_ns, 73_200);
         // Same-CPU probe without a cross-CPU pair sets slice_floor without inflating handoff.
         let same_only = super::derive_handoff_timings(
@@ -2783,8 +2880,8 @@ mod tests {
             None,
         );
         assert_eq!(same_only.handoff_max_ns, super::HANDOFF_DEFAULT_NS);
-        assert_eq!(same_only.slice_floor_ns, 704); // 700 aligned up to 32
-        assert_eq!(same_only.deep_idle_ns, 4_000);
+        assert_eq!(same_only.slice_floor_ns, 704); // 700 aligned up to 64
+        assert_eq!(same_only.deep_idle_ns, 64_000);
         assert_eq!(same_only.seat_burst_ns, 73_200);
     }
 
@@ -2796,29 +2893,37 @@ mod tests {
                     id: 0,
                     core: 0,
                     llc: 0,
+                    node: 0,
                     cache_size: 32,
                     big: true,
+                    cap_scale: 1024,
                 },
                 super::CpuShape {
                     id: 1,
                     core: 0,
                     llc: 0,
+                    node: 0,
                     cache_size: 32,
                     big: true,
+                    cap_scale: 1024,
                 },
                 super::CpuShape {
                     id: 2,
                     core: 1,
                     llc: 0,
+                    node: 0,
                     cache_size: 32,
                     big: true,
+                    cap_scale: 1024,
                 },
                 super::CpuShape {
                     id: 3,
                     core: 2,
                     llc: 0,
+                    node: 0,
                     cache_size: 32,
                     big: false,
+                    cap_scale: 512,
                 },
             ],
             nr_cpu_ids: 4,
@@ -2827,6 +2932,8 @@ mod tests {
             idle_states: vec![],
             tick_ns: 1_000_000,
             rank_words: vec![],
+            bpf_rank_words: vec![],
+            cpuperf_active: false,
         };
         // Full affinity: prefers same LLC, distinct big physical cores.
         assert_eq!(
@@ -2878,5 +2985,78 @@ mod tests {
         );
         let many = vec![100_000u64; 20];
         assert_eq!(super::compute_deep_idle_mask(&many, 4_000), 0xffff);
+    }
+
+    #[test]
+    fn home_budget_scales_to_gaming_tier_across_topologies() {
+        // Ryzen 7 9800X3D: 8C/16T single LLC
+        assert_eq!(
+            super::compute_home_budget(0xffff, 0xff00, 0, 0, 0, 8),
+            (2, 4)
+        );
+        // Ryzen 9 9950X3D: 16C/32T dual CCD, preferred X3D CCD0
+        assert_eq!(
+            super::compute_home_budget(0xffff_ffff, 0xff00_ff00, 0x0000_ffff, 0, 0, 16),
+            (2, 4)
+        );
+        // Core i9-14900K: 8P/16T + 16E/16T single LLC
+        assert_eq!(
+            super::compute_home_budget(0xffff_ffff, 0x0000_ff00, 0, 1, 0x0000_ffff, 24),
+            (2, 4)
+        );
+        // Core Ultra 9 285K: 8P + 16E non-SMT single LLC
+        assert_eq!(
+            super::compute_home_budget(0x00ff_ffff, 0, 0, 1, 0x0000_00ff, 24),
+            (2, 4)
+        );
+        // Verify cpu_tier_word isolates P-cores and E-cores on 14900K
+        // SAFETY: rodata is a plain zero-initializable C repr struct of integers/arrays.
+        let mut ro: super::bpf_skel::types::rodata = unsafe { std::mem::zeroed() };
+        ro.cake_online_word = 0xffff_ffff;
+        ro.cake_smt_right = 0x0000_ff00;
+        ro.cake_cap_tiers = 1;
+        ro.cake_cap_word = 0x0000_ffff;
+        ro.nr_online_cores = 24;
+        ro.cpu_llc_word.fill(0xffff_ffff);
+        super::publish_home_tier_rodata(&mut ro);
+        assert_eq!((ro.cake_home_cap, ro.cake_home_limit), (2, 4));
+        assert_eq!(ro.cake_home_tier_word, 0x0000_ffff);
+        assert_eq!(ro.cake_home_sat_lim, 56);
+        assert_eq!(ro.cpu_tier_word[0], 0x0000_ffff);
+        assert_eq!(ro.cpu_tier_word[20], 0xffff_0000);
+
+        // Symmetric dual-CCD non-X3D (e.g. Ryzen 9 7950X / 9950X): scopes home budget to one CCD
+        let mut sym_ccd: super::bpf_skel::types::rodata = unsafe { std::mem::zeroed() };
+        sym_ccd.cake_online_word = 0xffff_ffff;
+        sym_ccd.cake_smt_right = 0xffff_0000;
+        sym_ccd.nr_llcs = 2;
+        sym_ccd.nr_online_cores = 16;
+        for c in 0..8 {
+            sym_ccd.cpu_llc_word[c] = 0x00ff_00ff;
+            sym_ccd.cpu_llc_word[c + 16] = 0x00ff_00ff;
+            sym_ccd.cpu_llc_word[c + 8] = 0xff00_ff00;
+            sym_ccd.cpu_llc_word[c + 24] = 0xff00_ff00;
+        }
+        super::publish_home_tier_rodata(&mut sym_ccd);
+        assert_eq!((sym_ccd.cake_home_cap, sym_ccd.cake_home_limit), (2, 4));
+        assert_eq!(sym_ccd.cake_home_sat_lim, 56);
+
+        // Irregular SMT (smt_right == 0, cake_core_mates populated) + 4C/6C/8C no-SMT ceiling slack
+        let mut irreg: super::bpf_skel::types::rodata = unsafe { std::mem::zeroed() };
+        irreg.cake_online_word = 0x0fff; // 6C/12T
+        for c in 0..6 {
+            let a = c * 2;
+            let b = a + 1;
+            irreg.cake_core_mates[a] = 1u64 << b;
+            irreg.cake_core_mates[b] = 1u64 << a;
+        }
+        irreg.nr_online_cores = 6;
+        irreg.cpu_llc_word.fill(0x0fff);
+        super::publish_home_tier_rodata(&mut irreg);
+        assert_eq!((irreg.cake_home_cap, irreg.cake_home_limit), (1, 3));
+        assert_eq!(irreg.cake_home_sat_lim, 40);
+        assert_eq!(super::compute_home_sat_lim(8), 28);
+        assert_eq!(super::compute_home_sat_lim(6), 20);
+        assert_eq!(super::compute_home_sat_lim(4), 12);
     }
 }
