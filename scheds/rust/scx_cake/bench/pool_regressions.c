@@ -7,6 +7,7 @@
 #define CAKE_RMW_FULL(op, ptr, value) __atomic_fetch_##op(ptr, value, __ATOMIC_SEQ_CST)
 #define CAKE_LOAD_ACQ(ptr) __atomic_load_n(ptr, __ATOMIC_ACQUIRE)
 #define READ_ONCE(x) (*(const volatile typeof(x) *)&(x))
+#define barrier_var(var) asm volatile("" : "+r"(var))
 #define likely(x) __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)
 #define cake_stat_inc(site) ((void)(site))

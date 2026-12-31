@@ -47,9 +47,7 @@ struct cake_irq_sample cake_irq_samples[MAX_CPUS]
 
 static __always_inline struct cake_signal_counters *cake_signal_counters(void)
 {
-	u32 key = 0;
-
-	return bpf_map_lookup_elem(&cake_signal_stats, &key);
+	return bpf_map_lookup_elem(&cake_signal_stats, &cake_map_keys[0]);
 }
 
 /* Common MONOTONIC time is required for remote wake and IRQ sample ages. */
@@ -100,32 +98,29 @@ static __always_inline bool cake_signal_task_context(void)
 	return !(*(u32 *)bpf_this_cpu_ptr(&__preempt_count) & irq);
 }
 
-/* Stamps the wakee of a fresh input wake, or of a task woken by one, up to CAKE_SIGNAL_HOPS. */
-static __always_inline u64 cake_signal_inherit(struct task_struct *p, u64 token, bool fresh,
-					       u64 now, struct cake_signal_counters *s)
+/* Outlined waker inheritance for non-root wakeups up to CAKE_SIGNAL_HOPS. */
+static __noinline u64 cake_signal_inherit_waker(u32 pid, u64 now,
+						struct cake_signal_counters *s)
 {
-	u64 *slot = cake_signal_slot((u32)p->pid);
 	struct task_struct *waker;
 	u64 hops, root, waker_token;
+	u32 wpid;
 
-	if (fresh && (token & 1)) {
-		WRITE_ONCE(*slot, cake_signal_stamp((u32)p->pid, 0, token & ~3ULL));
-		return 0;
-	}
 	if (!cake_signal_task_context()) {
 		if (s)
 			s->values[CAKE_SIGNAL_IRQ_WAKER]++;
 		goto clear;
 	}
 	waker = bpf_get_current_task_btf();
+	wpid = (u32)waker->pid;
 	waker_token = scx_bpf_task_wake_signal_v1(waker);
 	if ((waker_token & 1) && cake_signal_fresh(waker_token, now)) {
 		hops = 1;
 		root = waker_token & ~3ULL;
 	} else {
-		u64 stamp = READ_ONCE(*cake_signal_slot((u32)waker->pid));
+		u64 stamp = READ_ONCE(*cake_signal_slot(wpid));
 
-		if (!cake_signal_stamp_live(stamp, (u32)waker->pid, now))
+		if (!cake_signal_stamp_live(stamp, wpid, now))
 			goto clear;
 		hops = ((stamp >> CAKE_STAMP_HOP_SHIFT) & 7) + 1;
 		root = (u64)(u32)stamp << CAKE_STAMP_TIME_SHIFT;
@@ -135,13 +130,13 @@ static __always_inline u64 cake_signal_inherit(struct task_struct *p, u64 token,
 			s->values[CAKE_SIGNAL_HOP_LIMIT]++;
 		goto clear;
 	}
-	WRITE_ONCE(*slot, cake_signal_stamp((u32)p->pid, hops, root));
+	WRITE_ONCE(*cake_signal_slot(pid), cake_signal_stamp(pid, hops, root));
 	if (s)
 		s->values[CAKE_SIGNAL_INHERIT_BASE + hops - 1]++;
 	return hops;
 clear:
-	if (READ_ONCE(*slot) >> CAKE_STAMP_PID_SHIFT == (u32)p->pid) {
-		WRITE_ONCE(*slot, 0);
+	if (READ_ONCE(*cake_signal_slot(pid)) >> CAKE_STAMP_PID_SHIFT == pid) {
+		WRITE_ONCE(*cake_signal_slot(pid), 0);
 		if (s)
 			s->values[CAKE_SIGNAL_CLEARED]++;
 	}
@@ -151,13 +146,16 @@ clear:
 /* ttwu: only a real wakeup has a waker; fork and exec placement inherit nothing. */
 static __noinline bool cake_signal_wake_cold(struct task_struct *p, bool ttwu)
 {
+	u64 pt = ((u64)(u32)p->pid << 2) | (u32)ttwu;
 	struct cake_signal_counters *s = NULL;
 	u64 token, now, hops = 0;
-	bool fresh;
 
+	barrier_var(pt);
 	token = scx_bpf_task_wake_signal_v1(p);
 	now = bpf_ktime_get_ns();
-	fresh = token && cake_signal_fresh(token, now);
+	if (token && cake_signal_fresh(token, now))
+		pt |= 2ULL;
+	barrier_var(pt);
 	if (cake_signals_observe) {
 		s = cake_signal_counters();
 		if (s) {
@@ -167,14 +165,21 @@ static __noinline bool cake_signal_wake_cold(struct task_struct *p, bool ttwu)
 				s->values[CAKE_SIGNAL_SELECT_FENCE]++;
 			if (!token)
 				s->values[CAKE_SIGNAL_SELECT_UNKNOWN]++;
-			if (token && !fresh)
+			if (token && !(pt & 2ULL))
 				s->values[now < (token & ~3ULL) ? CAKE_SIGNAL_CLOCK_ERROR :
 					  CAKE_SIGNAL_EXPIRED_SELECT]++;
 		}
 	}
-	if (ttwu)
-		hops = cake_signal_inherit(p, token, fresh, now, s);
-	return cake_signals_policy && (fresh || hops);
+	if (pt & 1ULL) {
+		u32 pid = (u32)(pt >> 2);
+
+		if ((pt & 2ULL) && (token & 1))
+			WRITE_ONCE(*cake_signal_slot(pid),
+				   cake_signal_stamp(pid, 0, token & ~3ULL));
+		else
+			hops = cake_signal_inherit_waker(pid, now, s);
+	}
+	return cake_signals_policy && ((pt & 2ULL) || hops);
 }
 
 static __always_inline bool cake_signal_wake(struct task_struct *p, bool ttwu)
@@ -190,7 +195,11 @@ static __noinline void cake_signal_running_cold(struct task_struct *p, u32 cpu)
 	struct cake_signal_counters *s = NULL;
 	struct cake_irq_sample *sample;
 	u64 now, total, elapsed, delta;
+	u32 cs = cpu & (MAX_CPUS - 1);
 
+	if (cpu == bpf_get_smp_processor_id())
+		cs |= 1U << 31;
+	barrier_var(cs);
 	now = bpf_ktime_get_ns();
 	if (cake_signals_observe) {
 		u64 token = scx_bpf_task_wake_signal_v1(p);
@@ -221,13 +230,13 @@ static __noinline void cake_signal_running_cold(struct task_struct *p, u32 cpu)
 			}
 		}
 	}
-	if (cpu != bpf_get_smp_processor_id())
+	if (!(cs & (1U << 31)))
 		return;
-	sample = &cake_irq_samples[cpu & (MAX_CPUS - 1)];
-	elapsed = now - sample->stamp;
-	if (sample->stamp && elapsed < CAKE_IRQ_SAMPLE_NS)
+	cs &= MAX_CPUS - 1;
+	sample = &cake_irq_samples[cs];
+	if (sample->stamp && now - sample->stamp < CAKE_IRQ_SAMPLE_NS)
 		return;
-	total = scx_bpf_cpu_irq_ns_v1((s32)cpu);
+	total = scx_bpf_cpu_irq_ns_v1((s32)cs);
 	if (s)
 		s->values[CAKE_SIGNAL_IRQ_SAMPLES]++;
 	if (total == ~0ULL) {
@@ -238,6 +247,7 @@ static __noinline void cake_signal_running_cold(struct task_struct *p, u32 cpu)
 			s->values[CAKE_SIGNAL_IRQ_UNKNOWN]++;
 		return;
 	}
+	elapsed = now - sample->stamp;
 	delta = total - sample->total;
 	if (!sample->stamp || elapsed > CAKE_IRQ_WINDOW_NS || total < sample->total ||
 	    delta > elapsed) {

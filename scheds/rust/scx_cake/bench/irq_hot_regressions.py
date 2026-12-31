@@ -245,6 +245,7 @@ def main():
         "cake_smt_expand",
         "cake_cpu_irq_hot",
         "cake_irq_hot_cores_sync",
+        "cake_irq_hot_set_wide",
         "cake_irq_hot_set",
     ]
     with tempfile.TemporaryDirectory(prefix="cake-irq-test-") as directory:

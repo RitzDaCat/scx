@@ -8,8 +8,9 @@ each pattern's kernel need (🐧 stock or 🧩 patch).
 `scx_cake 1.5.1` (`d55f59359`, 🐧 stock 6.12+) unifies gaming-tier Fixed Homes, 128 B-isolated
 per-LLC sharded idle words, C1/C2/C3 shallow-first cpuidle ordering, pool-tapered compute-hog
 slices (`750..375 us` + `+1.5 ms` non-compounding horizon), priority/hog-aware wake preemption,
-retired per-IRQ tracepoints (`0 B`), and Core-7 register packing (`34` spills / `64` fills,
-`p80 = 0/0`). Across 1,700+ multi-load RitzGate, live Proton `LORT`, and Zen 5 PMU/census slots
+retired per-IRQ tracepoints (`0 B`), per-LLC C-state/seat sharding with owner-private `qmarked`,
+branchless zero-DIV monotonic slice ramps, and **`TOTAL 0/0` BPF stack spills/fills** across the
+entire object. Across 1,700+ multi-load RitzGate, live Proton `LORT`, and Zen 5 PMU/census slots
 against `1.4.3`, `1.4.7`, `1.4.9`, `1.5.0`, `scx_cosmos 1.1.8`, and `scx_lavd 1.1.5`, `1.5.1`
 matches clean Quiet ceiling (~301 Avg / 274 1% low / 261 0.1% low FPS, `< 4.0 ms` max), cuts
 loaded BPF CPU cost `14–16%` below `1.4.7`, and lifts `heavy16` (`16 x nice 0`) to
@@ -55,8 +56,9 @@ On a host whose present CPU ids fit in 64 bits, cake keeps really idle CPUs in B
 claims them with an inline bounded CAS, and turns the kernel's builtin idle masks off. Originally
 landed in `1.3.1` (§G103) as a single cache-line pair (`idle` + `claimed`), `1.5.1` evolves this
 into **128 B-isolated per-LLC claimable idle words** (`cake_own_idle[MAX_LLCS]`) so multi-CCD hosts
-incur zero cross-CCD cache-line RFOs, splits cpuidle preference into `C1 < C2 < C3`, and packs
-Core-7 callbacks down to `34` spills / `64` fills (`p80 = 0/0`). Wide hosts (`> 64` CPU IDs) keep
+incur zero cross-CCD cache-line RFOs (alongside per-LLC C2/C3 and stage-seat words), splits
+cpuidle preference into `C1 < C2 < C3`, and eliminates stack spills across the entire BPF object
+(`TOTAL 0/0`). Wide hosts (`> 64` CPU IDs) keep
 the kernel's masks and picker. The original single-word idea comes from Andrea Righi's
 `lib/cid_idle.h`, [credited here](../ACCREDITATION.md). The current mechanism is in
 [DESIGN.md](../DESIGN.md#hardware-discovery), the `1.5.1` multi-load measurements are in the
